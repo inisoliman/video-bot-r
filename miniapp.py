@@ -39,6 +39,10 @@ NO_CACHE_CONTROL = "no-store"
 # زر لوحة المفاتيح الرئيسية (يقرأه handlers.helpers، ويطابقه handlers.user_handlers)
 MINIAPP_KEYBOARD_TEXT = "📱 مكتبة الميني أب 🟣"
 
+# Slug التطبيق المسجل لدى البوت؛ رابط إعادة الفتح من الشات https://t.me/<bot>?startapp=library
+# يطابق LIBRARY_COMMAND في handlers.user_handlers (لا نستوردها هنا لتجنب حلقة الاستيراد)
+STARTAPP_SLUG = "library"
+
 # حدود المتغيرات البيئية (تُقرأ عند الطلب لتبقى قابلة للاختبار دون إعادة استيراد)
 _BOT_TOKEN_VARS = ("MINIAPP_BOT_TOKEN", "BOT_TOKEN")
 
@@ -434,6 +438,12 @@ main{padding:12px 14px}
   background:#222a3a;color:#fff;border-radius:12px;padding:10px 14px;font-size:14px;
   opacity:0;transform:translateY(8px);transition:opacity .18s,transform .18s;pointer-events:none}
 .toast.show{opacity:1;transform:none}
+.relaunch{display:flex;flex-direction:column;gap:8px;margin:0 0 12px;padding:10px 12px;
+  border:1px solid var(--accent);border-radius:12px;background:var(--surface-2);
+  color:var(--text);font-size:13px;line-height:1.5}
+.relaunch p{margin:0}
+.relaunch .btn{flex:0 0 auto;width:100%;background:var(--accent);border-color:var(--accent);
+  color:#fff;font-weight:600}
 .skeleton{height:170px;border-radius:var(--radius);background:linear-gradient(90deg,
   var(--surface) 25%,var(--surface-2) 50%,var(--surface) 75%);background-size:200% 100%;
   animation:slide 1.2s infinite}
@@ -465,6 +475,11 @@ main{padding:12px 14px}
   </div>
 </header>
 <main>
+  <div id="relaunchBanner" class="relaunch" hidden>
+    <p>بيانات تيليجرام لم تصل عبر هذا الزر، فلا يمكن إرسال الفيديو إلى محادثتك.
+    أعد الفتح من الشات لتصل بياناتك:</p>
+    <button class="btn" id="relaunchBtn" type="button">📱 إعادة الفتح من الشات</button>
+  </div>
   <div id="status" class="status" role="status" aria-live="polite">جارٍ التحميل…</div>
   <div id="grid" class="grid" hidden></div>
   <div class="pager" id="pager" hidden>
@@ -561,8 +576,40 @@ main{padding:12px 14px}
     return false;
   }
 
+  function openDeepLink() {
+    if (!DEEP_LINK) return false;
+    try {
+      // تحويل لرقم t.me داخل webview تيليجرام يعترضه العميل فيعيد فتح التطبيق
+      // في سياق المحادثة مع initData؛ في المتصفح الخارجي تظهر صفحة التوجيه فقط
+      window.location.replace(DEEP_LINK);
+      return true;
+    } catch (e) {}
+    return false;
+  }
+
+  function setRelaunchBanner(visible) {
+    if (relaunchBannerEl) relaunchBannerEl.hidden = !visible;
+  }
+
+  function maybeRelaunch() {
+    if (!DEEP_LINK || !window.TelegramWebviewProxy) return;
+    if (signedInitData()) { setRelaunchBanner(false); return; }
+    var firstAttempt = true;
+    try {
+      firstAttempt = sessionStorage.getItem("__relink_attempted__") === null;
+      if (firstAttempt) sessionStorage.setItem("__relink_attempted__", "1");
+    } catch (e) {}
+    setRelaunchBanner(true);
+    if (firstAttempt) openDeepLink();
+  }
+
   var initializedTelegram = null;
   var BOT_URL = __BOT_URL_JSON__;
+  // إعادة الفتح من الشات: بعض العملاء تفتح زر web_app في لوحة الرد داخل webview
+  // فيها الوسيط (TelegramWebviewProxy) لكنها لا تمرر بيانات الإطلاق (initData)،
+  // فلا يمكن إرسال الفيديو. الرابط العميق t.me/?startapp= يعيد فتح التطبيق في
+  // سياق المحادثة فتصل البيانات (يعترض العميل التحويل)، ولا تُرسَل أي رسالة.
+  var DEEP_LINK = __DEEP_LINK_JSON__;
   var PAGE_SIZE = __PAGE_SIZE__;
   var state = { query: "", category: "", page: 0, loading: false, inflight: 0,
                 favorites: {}, hasMore: false, opening: false };
@@ -588,7 +635,8 @@ main{padding:12px 14px}
       chipsWrapEl = el("chipsWrap"), pagerEl = el("pager"), prevEl = el("prev"), nextEl = el("next"),
       pageLabelEl = el("pageLabel"), searchEl = el("q"), toastEl = el("toast"),
       retryEl = el("retry"), fullscreenBtn = el("fullscreenBtn"), shareBtn = el("shareBtn"),
-      homeBtn = el("homeBtn");
+      homeBtn = el("homeBtn"),
+      relaunchBannerEl = el("relaunchBanner"), relaunchBtnEl = el("relaunchBtn");
 
   function text(value) { return value == null ? "" : String(value); }
 
@@ -744,8 +792,13 @@ main{padding:12px 14px}
     if (!iData) {
       console.warn("Missing initData - cannot send video");
       if (window.TelegramWebviewProxy) {
-        // داخل تيليجرام فعلاً لكن بيانات الإطلاق لم تصل: إعادة الفتح هي الحل
-        toast("لم تصل بيانات تيليجرام إلى المكتبة. أغلق النافذة وأعد فتحها من زر المكتبة.");
+        if (DEEP_LINK) {
+          setRelaunchBanner(true);
+          toast("لم تصل بيانات تيليجرام عبر هذا الزر — أعد الفتح من الشات بالزر أعلاه.");
+        } else {
+          // داخل تيليجرام فعلاً لكن بيانات الإطلاق لم تصل: إعادة الفتح هي الحل
+          toast("لم تصل بيانات تيليجرام إلى المكتبة. أغلق النافذة وأعد فتحها من زر المكتبة.");
+        }
       } else {
         toast("افتح المكتبة من داخل تيليجرام حتى يصل الفيديو إلى محادثتك.");
       }
@@ -1249,12 +1302,13 @@ main{padding:12px 14px}
   fullscreenBtn.addEventListener("click", toggleFullscreen);
   shareBtn.addEventListener("click", shareLibrary);
   homeBtn.addEventListener("click", addToHome);
-  // تُقرأ قدرات SDK المتأخر عند الإقلاع وعند اكتمال تحميله، لا عند أي إجراء يتطلب نقراً
+  if (relaunchBtnEl) relaunchBtnEl.addEventListener("click", function () { openDeepLink(); });
   function syncTelegramTools() {
     watchSafeArea();
     syncFullscreen();
     setupBackButton();
     setupHomeButton();
+    maybeRelaunch();
   }
   syncTelegramTools();
   if (telegramSdk) telegramSdk.addEventListener("load", syncTelegramTools);
@@ -1272,8 +1326,11 @@ main{padding:12px 14px}
 def render_page():
     """HTML المكتبة جاهزاً للنشر: بلا أسرار ولا تلقيم من الطلب."""
     safe_bot_url = bot_deep_link(os.getenv("MINIAPP_BOT_USERNAME", ""))
+    # رابط إعادة الفتح من الشات عند فتح التطبيق دون بيانات إطلاق (انظر openDeepLink)
+    deep_link = f"{safe_bot_url}?startapp={STARTAPP_SLUG}" if safe_bot_url else ""
     page = (_PAGE_TEMPLATE
             .replace("__BOT_URL_JSON__", json.dumps(safe_bot_url))
+            .replace("__DEEP_LINK_JSON__", json.dumps(deep_link))
             .replace("__PAGE_SIZE__", str(LIBRARY_PAGE_SIZE))
             .replace("__PREFIX__", URL_PREFIX))
     # الوسوم المرئية أولاً حتى تظهر العربية ونجوم التقييم بشكل صحيح،

@@ -578,6 +578,18 @@ class GroupLaunchPageContract(unittest.TestCase):
     def test_bot_link_is_the_plain_bot_deep_link(self):
         self.assertIn(json.dumps(f'https://t.me/{BOT_USERNAME}'), self.rendered)
 
+    def test_relaunch_deep_link_is_the_startapp_link(self):
+        # عند فتح التطبيق دون بيانات إطلاق (بعض إصدارات Desktop): يعيد الفتح
+        # من الشات عبر رابط ?startapp= الذي يمرر initData
+        self.assertIn(json.dumps(f'https://t.me/{BOT_USERNAME}?startapp=library'),
+                      self.rendered)
+        self.assertIn('id="relaunchBanner"', self.rendered)
+
+    def test_relaunch_js_contract(self):
+        for token in ('openDeepLink', 'maybeRelaunch', 'setRelaunchBanner',
+                      '__relink_attempted__', 'DEEP_LINK'):
+            self.assertIn(token, self.js, token)
+
 
 @unittest.skipUnless(SYNC_PLAYWRIGHT is not None,
                      'Playwright is not installed (pip install playwright && '
@@ -603,7 +615,7 @@ class GroupLaunchBrowserTest(unittest.TestCase):
         cls.browser.close()
         cls._playwright.stop()
 
-    def open_page(self, stub, shim, query):
+    def open_page(self, stub, shim, query, wait_card=True):
         page = self.browser.new_page()
         self.addCleanup(page.close)
         errors = []
@@ -645,11 +657,17 @@ class GroupLaunchBrowserTest(unittest.TestCase):
                 posts.append(('open', json.loads(request.post_data or '{}')))
                 return route.fulfill(status=200, content_type='application/json',
                                      body='{"ok": true, "video_id": 41}')
+            # التحويل إلى رابط إعادة الفتح من الشات (يعترضه العميل فيعاد فتح
+            # التطبيق في سياق المحادثة): نمثله هنا بصفحة علامة
+            if target == 'https://t.me/' + BOT_USERNAME:
+                return route.fulfill(status=200, content_type='text/html; charset=utf-8',
+                                     body='<html><body>tme-marker</body></html>')
             return route.abort()
 
         page.route('**/*', lambda route: respond(route, route.request))
         page.goto(document_url + query)
-        page.wait_for_selector('.card', timeout=10000)
+        if wait_card:
+            page.wait_for_selector('.card', timeout=10000)
         page.wait_for_timeout(100)
         return page, errors, gets, posts
 
@@ -698,6 +716,39 @@ class GroupLaunchBrowserTest(unittest.TestCase):
         toast = page.evaluate("() => document.getElementById('toast').textContent")
         self.assertIn('افتح المكتبة من داخل تيليجرام', toast)
         self.assertEqual(posts, [])
+
+    def test_missing_data_in_telegram_auto_relaunches_to_chat_link(self):
+        # سيناريو العملاء التي تفتح التطبيق دون بيانات الإطلاق (بعض إصدارات
+        # Desktop عند ضغط زر لوحة الرد): الوسيط موجود لكن initData غائبة.
+        # النتيجة: تحويل تلقائي (location.replace) لرابط الشات العميق
+        # t.me/?startapp= الذي يعترضه العميل ويعيد فتح التطبيق في سياق
+        # المحادثة فتصل initData — بلا رسالة في الشات.
+        shim = ('window.__rec = { ready: 0, expand: 0, close: 0, isFullscreen: false,'
+                ' events: [], haptics: [], log: [] };'
+                'window.TelegramWebviewProxy = { postEvent: function () {} };')
+        # تحويل الصفحة إلى رابط t.me يلغي انتظار .card
+        page, errors, _gets, _posts = self.open_page(
+            SDK_ONLY_STUB, shim, '?startapp=library', wait_card=False)
+        self.assertEqual(errors, [])
+        page.wait_for_url('https://t.me/' + BOT_USERNAME + '?startapp=library', timeout=5000)
+
+    def test_missing_data_retry_button_relaunches_to_chat_link(self):
+        # المسار اليدوي: سبق أن حدثت محاولة (علامة في sessionStorage) فيظهر
+        # البانر دون تحويل تلقائي، والنقر على الزر يعيد المحاولة.
+        shim = ('window.__rec = { ready: 0, expand: 0, close: 0, isFullscreen: false,'
+                ' events: [], haptics: [], log: [] };'
+                'window.TelegramWebviewProxy = { postEvent: function () {} };'
+                'sessionStorage.setItem("__relink_attempted__", "1");')
+        page, errors, _gets, _posts = self.open_page(SDK_ONLY_STUB, shim, '?startapp=library')
+        self.assertEqual(errors, [])
+        # لا تحويل تلقائي: بقيت على صفحة التطبيق وبانر الإعادة ظاهر
+        self.assertNotIn('t.me/', page.url)
+        banner = page.locator('#relaunchBanner')
+        self.assertTrue(banner.is_visible())
+        self.assertIn('إعادة الفتح من الشات', banner.inner_text())
+        page.locator('#relaunchBtn').click()
+        page.wait_for_url('https://t.me/' + BOT_USERNAME + '?startapp=library', timeout=5000)
+        self.assertIn('t.me', page.url)
 
 
 if __name__ == '__main__':

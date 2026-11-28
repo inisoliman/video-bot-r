@@ -80,14 +80,38 @@ class LaunchDataPageContract(unittest.TestCase):
     def test_inside_telegram_without_launch_data_has_its_own_message(self):
         self.assertIn("لم تصل بيانات تيليجرام إلى المكتبة", self.js)
 
+    def test_relaunch_banner_and_deep_link_js_present(self):
+        # تعويض العملاء التي تفتح التطبيق دون بيانات إطلاق (بعض إصدارات Desktop)
+        for token in ("openDeepLink", "maybeRelaunch", "setRelaunchBanner",
+                      "__relink_attempted__", "DEEP_LINK"):
+            self.assertIn(token, self.js, token)
+        self.assertIn('id="relaunchBanner"', self.rendered)
+        self.assertIn('id="relaunchBtn"', self.rendered)
+
+    def test_deep_link_embedded_when_bot_username_known(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"MINIAPP_BOT_USERNAME": "good_bot"}):
+            body = miniapp.render_page()
+        self.assertIn('"https://t.me/good_bot?startapp=library"', body)
+
+    def test_deep_link_empty_without_bot_username(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"MINIAPP_BOT_USERNAME": ""}):
+            body = miniapp.render_page()
+        self.assertIn('var DEEP_LINK = "";', body)
+
 
 class ReplyKeyboardContract(unittest.TestCase):
-    """لوحة الرد يجب ألا تحمل ``web_app`` — وإلا فشل الإرسال على Desktop.
+    """زر الميني أب في لوحة الرد: ``web_app`` في الخاص، نصي في الجروب.
 
-    العميل يفتح زر ``web_app`` في لوحة الرد في متصفح خارجي: لا
-    ``TelegramWebviewProxy`` ولا ``initData``، فتظهر رسالة «افتح المكتبة من داخل
-    تيليجرام». المسار الموثوق زر ``web_app`` داخل رسالة (InlineKeyboardButton)،
-    وهو ما يرسله /library وزر اللوحة معاً.
+    الخاص: الزر يحمل الحقل الرسمي ``web_app`` فيفتحه العميل الداعم مباشرة داخل
+    تيليجرام بلا رسالة في الشات. العميل الذي يفتحه دون بيانات الإطلاق (بعض
+    إصدارات Desktop) يعوّضه جانب الصفحة: رابط إعادة الفتح من الشات
+    ``t.me/?startapp=library`` الذي يمرر initData (انظر openDeepLink في
+    miniapp.py)، والعميل الذي يرسل النص يحظى بالمسار الاحتياطي: رد البوت بزر
+    ``web_app`` داخل رسالة (نفس مسار /library).
     """
 
     @classmethod
@@ -148,7 +172,11 @@ class LaunchDataBrowserTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.rendered = miniapp.render_page()
+        # تثبيت: بلا رابط إعادة فتح (اسم بوت غير معروف) — سيناريو «رسالة غياب البيانات»
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"MINIAPP_BOT_USERNAME": ""}):
+            cls.rendered = miniapp.render_page()
         cls._playwright = SYNC_PLAYWRIGHT().start()
         try:
             cls.browser = cls._playwright.chromium.launch()
