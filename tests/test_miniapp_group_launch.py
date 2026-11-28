@@ -587,7 +587,7 @@ class GroupLaunchPageContract(unittest.TestCase):
 
     def test_relaunch_js_contract(self):
         for token in ('openDeepLink', 'maybeRelaunch', 'setRelaunchBanner',
-                      '__relink_attempted__', 'DEEP_LINK'):
+                      'DEEP_LINK'):
             self.assertIn(token, self.js, token)
 
 
@@ -615,7 +615,7 @@ class GroupLaunchBrowserTest(unittest.TestCase):
         cls.browser.close()
         cls._playwright.stop()
 
-    def open_page(self, stub, shim, query, wait_card=True):
+    def open_page(self, stub, shim, query):
         page = self.browser.new_page()
         self.addCleanup(page.close)
         errors = []
@@ -666,8 +666,7 @@ class GroupLaunchBrowserTest(unittest.TestCase):
 
         page.route('**/*', lambda route: respond(route, route.request))
         page.goto(document_url + query)
-        if wait_card:
-            page.wait_for_selector('.card', timeout=10000)
+        page.wait_for_selector('.card', timeout=10000)
         page.wait_for_timeout(100)
         return page, errors, gets, posts
 
@@ -717,35 +716,23 @@ class GroupLaunchBrowserTest(unittest.TestCase):
         self.assertIn('افتح المكتبة من داخل تيليجرام', toast)
         self.assertEqual(posts, [])
 
-    def test_missing_data_in_telegram_auto_relaunches_to_chat_link(self):
-        # سيناريو العملاء التي تفتح التطبيق دون بيانات الإطلاق (بعض إصدارات
-        # Desktop عند ضغط زر لوحة الرد): الوسيط موجود لكن initData غائبة.
-        # النتيجة: تحويل تلقائي (location.replace) لرابط الشات العميق
-        # t.me/?startapp= الذي يعترضه العميل ويعيد فتح التطبيق في سياق
-        # المحادثة فتصل initData — بلا رسالة في الشات.
+    def test_missing_data_shows_relaunch_banner_and_retry_navigates(self):
+        # سيناريو نادر: التطبيق فُتح دون بيانات الإطلاق (الوسيط موجود لكن
+        # initData غائبة). النتيجة: بانر «إعادة الفتح من الشات» يدوي فقط —
+        # بلا تحويل تلقائي (بعض العملاء يعيد فتح التطبيق عبر t.me أيضاً
+        # دون بيانات، فالتحويل التلقائي كان يسبب حلقة فتح/إغلاق على
+        # الكمبيوتر) — والنقر على الزر يحوّل إلى الرابط العميق.
         shim = ('window.__rec = { ready: 0, expand: 0, close: 0, isFullscreen: false,'
                 ' events: [], haptics: [], log: [] };'
                 'window.TelegramWebviewProxy = { postEvent: function () {} };')
-        # تحويل الصفحة إلى رابط t.me يلغي انتظار .card
-        page, errors, _gets, _posts = self.open_page(
-            SDK_ONLY_STUB, shim, '?startapp=library', wait_card=False)
-        self.assertEqual(errors, [])
-        page.wait_for_url('https://t.me/' + BOT_USERNAME + '?startapp=library', timeout=5000)
-
-    def test_missing_data_retry_button_relaunches_to_chat_link(self):
-        # المسار اليدوي: سبق أن حدثت محاولة (علامة في sessionStorage) فيظهر
-        # البانر دون تحويل تلقائي، والنقر على الزر يعيد المحاولة.
-        shim = ('window.__rec = { ready: 0, expand: 0, close: 0, isFullscreen: false,'
-                ' events: [], haptics: [], log: [] };'
-                'window.TelegramWebviewProxy = { postEvent: function () {} };'
-                'sessionStorage.setItem("__relink_attempted__", "1");')
         page, errors, _gets, _posts = self.open_page(SDK_ONLY_STUB, shim, '?startapp=library')
         self.assertEqual(errors, [])
-        # لا تحويل تلقائي: بقيت على صفحة التطبيق وبانر الإعادة ظاهر
+        # لا تحويل تلقائي: بقيت على صفحة التطبيق والبانر ظاهر
         self.assertNotIn('t.me/', page.url)
         banner = page.locator('#relaunchBanner')
         self.assertTrue(banner.is_visible())
         self.assertIn('إعادة الفتح من الشات', banner.inner_text())
+        # النقر اليدوي على الزر يحوّل إلى رابط الشات العميق
         page.locator('#relaunchBtn').click()
         page.wait_for_url('https://t.me/' + BOT_USERNAME + '?startapp=library', timeout=5000)
         self.assertIn('t.me', page.url)

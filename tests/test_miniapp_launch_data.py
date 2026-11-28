@@ -81,9 +81,11 @@ class LaunchDataPageContract(unittest.TestCase):
         self.assertIn("لم تصل بيانات تيليجرام إلى المكتبة", self.js)
 
     def test_relaunch_banner_and_deep_link_js_present(self):
-        # تعويض العملاء التي تفتح التطبيق دون بيانات إطلاق (بعض إصدارات Desktop)
+        # تعويض الحالات النادرة اللي بتفتح التطبيق دون بيانات إطلاق: بانر
+        # «إعادة الفتح من الشات» يدوي (بلا تحويل تلقائي حتى لا تتكرر حلقات
+        # الفتح/الإغلاق) + الرابط العميق t.me
         for token in ("openDeepLink", "maybeRelaunch", "setRelaunchBanner",
-                      "__relink_attempted__", "DEEP_LINK"):
+                      "DEEP_LINK"):
             self.assertIn(token, self.js, token)
         self.assertIn('id="relaunchBanner"', self.rendered)
         self.assertIn('id="relaunchBtn"', self.rendered)
@@ -104,14 +106,16 @@ class LaunchDataPageContract(unittest.TestCase):
 
 
 class ReplyKeyboardContract(unittest.TestCase):
-    """زر الميني أب في لوحة الرد: ``web_app`` في الخاص، نصي في الجروب.
+    """زر الميني أب في لوحة الرد نصي دائماً (لا ``web_app``).
 
-    الخاص: الزر يحمل الحقل الرسمي ``web_app`` فيفتحه العميل الداعم مباشرة داخل
-    تيليجرام بلا رسالة في الشات. العميل الذي يفتحه دون بيانات الإطلاق (بعض
-    إصدارات Desktop) يعوّضه جانب الصفحة: رابط إعادة الفتح من الشات
-    ``t.me/?startapp=library`` الذي يمرر initData (انظر openDeepLink في
-    miniapp.py)، والعميل الذي يرسل النص يحظى بالمسار الاحتياطي: رد البوت بزر
-    ``web_app`` داخل رسالة (نفس مسار /library).
+    الحقل الرسمي ``web_app`` على زر لوحة الرد لا يمرر بيانات الإطلاق
+    (initData) على بعض العملاء (بعض إصدارات Desktop/Android) فتُفتح المكتبة
+    بلا هوية المستخدم ولا يمكن إرسال الفيديو، وتتلزم به تيليجرام في الجروب
+    أصلاً (400). المسار الموثوق عبر كل الأجهزة: الزر النصي → رد البوت بزر
+    ``web_app`` داخل رسالة (الخاص، نفس مسار /library) أو رابط
+    ``t.me/<bot>?startapp=library`` (الجروب). تعويض إضافي في الصفحة نفسها
+    (banner + زر إعادة فتح يدوي عبر openDeepLink) لأي حالة نادرة تُفتح فيها
+    المكتبة دون بيانات إطلاق.
     """
 
     @classmethod
@@ -120,21 +124,29 @@ class ReplyKeyboardContract(unittest.TestCase):
         cls.helpers = helpers
         cls.user_handlers = user_handlers
 
-    def test_main_menu_web_app_button_is_miniapp_only(self):
+    def test_main_menu_keyboard_button_is_plain_text(self):
+        """زر الميني أب في اللوحة نصي في الخاص والجروب: لا حقل ``web_app``.
+
+        الضغط يرسل النص فيعالجه ``handle_miniapp_button`` (رد بزر web_app داخل
+        رسالة في الخاص / رابط t.me في الجروب) — المسار الموثوق على كل الأجهزة.
+        """
         import json
-        from handlers import helpers, button_styles
+        from handlers import helpers
 
-        with support.env(BOT_TOKEN="123456:X",
-                         APP_URL="https://example.onrender.com"):
-            markup = helpers.main_menu("video_bot")
-        payload = json.loads(markup.to_json())
-        buttons = [button for row in payload["keyboard"] for button in row]
-        self.assertTrue(buttons)
-        web_app_buttons = [button for button in buttons if "web_app" in button]
-        self.assertEqual(len(web_app_buttons), 1)
-        self.assertEqual(web_app_buttons[0]["text"], helpers.MINIAPP_KEYBOARD_TEXT)
+        for chat_type in ("private", "group"):
+            with self.subTest(chat_type=chat_type):
+                with support.env(BOT_TOKEN="123456:X",
+                                 APP_URL="https://example.onrender.com"):
+                    markup = helpers.main_menu("video_bot", chat_type=chat_type)
+                payload = json.loads(markup.to_json())
+                buttons = [button for row in payload["keyboard"] for button in row]
+                self.assertTrue(buttons)
+                self.assertEqual([b for b in buttons if "web_app" in b], [])
+                self.assertEqual([b for b in buttons
+                                  if b.get("text") == helpers.MINIAPP_KEYBOARD_TEXT][0],
+                                 buttons[-1])
 
-    def test_miniapp_button_carries_the_web_app_field(self):
+    def test_miniapp_button_is_plain_text(self):
         import json
         from handlers import helpers
 
@@ -149,9 +161,9 @@ class ReplyKeyboardContract(unittest.TestCase):
         self.assertEqual(len(rows[0]), 1)
         button = rows[0][0]
         self.assertEqual(button["text"], helpers.MINIAPP_KEYBOARD_TEXT)
-        # حقل web_app الرسمي: يفتح العميل الداعم التطبيق مباشرة بلا رسالة،
-        # والعميل غير الداعم يرسل النص فيعالجه المسار الاحتياطي
-        self.assertEqual(button["web_app"], {"url": "https://example.onrender.com/app"})
+        # نصي دائماً: الضغط يرسل النص فيرد البوت بزر web_app داخل رسالة
+        self.assertNotIn("web_app", button)
+        self.assertEqual(button["style"], "primary")
 
     def test_library_prompt_carries_the_web_app_button(self):
         from handlers import user_handlers

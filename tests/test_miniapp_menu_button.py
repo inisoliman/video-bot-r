@@ -4,9 +4,12 @@
 ``user_handlers.handle_miniapp_button`` بردّ يحمل زر ``web_app``، والتيليجرام يرفض
 أزرار ``web_app`` خارج المحادثة الخاصة (BUTTON_TYPE_INVALID) فلا يظهر أي رد.
 
-المسار الآن: زر لوحة المفاتيح يستخدم الحقل الرسمي ``web_app`` (يفتح المكتبة في
-العملاء الداعمة)، والعملاء التي ترسل النص بدلاً من ذلك تحصل في الجروب على رابط
-``https://t.me/<bot>?startapp=library`` أو نص إرشادي — دائماً بردّ واحد.
+المسار الآن: زر لوحة المفاتيح نصي دائماً (الخاص والجروب): الضغط يرسل النص،
+فيعالجه ``user_handlers.handle_miniapp_button`` برد واحد: في الخاص زر
+``web_app`` داخل رسالة (نفس مسار /library، يفتح التطبيق مع بيانات الإطلاق على
+كل الأجهزة)، وفي الجروب رابط ``https://t.me/<bot>?startapp=library`` أو نص
+إرشادي. حقل ``web_app`` الرسمي على زر لوحة الرد لا يمرر initData على بعض
+العملاء (بعض إصدارات Desktop/Android) فيرفض البوت الاعتماد عليه.
 
 كل شيء أوفلاين: ``support`` يحجب HTTP وقاعدة البيانات، والبوت كائن يسجل الاستدعاءات.
 """
@@ -120,19 +123,18 @@ class MenuKeyboardTest(support.OfflineTestCase):
         return [button for row in keyboard_json["keyboard"] for button in row
                 if button.get("text") == MINIAPP_KEYBOARD_TEXT]
 
-    def test_menu_button_is_web_app_in_private(self):
-        """زر لوحة الرد في الخاص يحمل الحقل الرسمي ``web_app``: يفتح المكتبة
-        مباشرة داخل تيليجرام بلا رسالة في الشات.
-
-        العميل غير الداعم يرسل النص مكان الحقل، فيعالجه
-        ``handle_miniapp_button`` بالمسار الاحتياطي (زر ``web_app`` داخل رسالة —
-        نفس مسار /library). انظر handle_miniapp_button.
+    def test_menu_button_is_plain_text_in_private(self):
+        """زر لوحة الرد في الخاص نصي (لا ``web_app``): الضغط يرسل النص، فيرد
+        البوت بزر ``web_app`` داخل رسالة (نفس مسار /library) — المسار الموثوق
+        الذي يفتح التطبيق مع بيانات الإطلاق على كل الأجهزة. حقل ``web_app`` على
+        زر لوحة الرد لا يمرر initData على بعض العملاء (بعض إصدارات
+        Desktop/Android) فلا يعتمد عليه البوت.
         """
         with support.env(**BASE_ENV):
             keyboard = self.menu_json()["keyboard"]
         buttons = self.miniapp_buttons({"keyboard": keyboard})
         self.assertEqual(len(buttons), 1)
-        self.assertEqual(buttons[0].get("web_app"), {"url": f"{APP_URL}/app"})
+        self.assertNotIn("web_app", buttons[0])
         self.assertNotIn("request_contact", buttons[0])
         # الزر في صفّه وحده
         self.assertEqual(len([row for row in keyboard
@@ -242,8 +244,9 @@ class GroupButtonPressTest(support.OfflineTestCase):
                 self.assertNotIn("reply_markup", kwargs)
 
     def test_private_press_sends_the_web_app_button(self):
-        """إذا أرسل العميل النص في الخاص (بدلاً من فتح حقل ``web_app``) يرد
-        بزر web_app داخل رسالة — المسار الاحتياطي، نفس مسار /library.
+        """الضغط في الخاص (نص الزر) يرد بزر web_app داخل رسالة — نفس مسار
+        /library، وهو المسار الموثوق الذي يفتح التطبيق مع بيانات الإطلاق على
+        كل الأجهزة.
         """
         replies = self.press("private", chat_id=support.MEMBER_ID)
         self.assertEqual(len(replies), 1)

@@ -594,21 +594,20 @@ main{padding:12px 14px}
   function maybeRelaunch() {
     if (!DEEP_LINK || !window.TelegramWebviewProxy) return;
     if (signedInitData()) { setRelaunchBanner(false); return; }
-    var firstAttempt = true;
-    try {
-      firstAttempt = sessionStorage.getItem("__relink_attempted__") === null;
-      if (firstAttempt) sessionStorage.setItem("__relink_attempted__", "1");
-    } catch (e) {}
+    // لا تحويل تلقائي: بعض العملاء يعيد فتح التطبيق عبر رابط t.me بدون
+    // بيانات إطلاق أيضاً، فيتكرر المشهد (حلقة فتح/إغلاق). البانر يبقى يدوياً:
+    // يضغط المستخدم الزر فقط عند الحاجة، فيتحول إلى الشات ويُعاد الفتح هناك
     setRelaunchBanner(true);
-    if (firstAttempt) openDeepLink();
   }
 
   var initializedTelegram = null;
   var BOT_URL = __BOT_URL_JSON__;
-  // إعادة الفتح من الشات: بعض العملاء تفتح زر web_app في لوحة الرد داخل webview
-  // فيها الوسيط (TelegramWebviewProxy) لكنها لا تمرر بيانات الإطلاق (initData)،
-  // فلا يمكن إرسال الفيديو. الرابط العميق t.me/?startapp= يعيد فتح التطبيق في
-  // سياق المحادثة فتصل البيانات (يعترض العميل التحويل)، ولا تُرسَل أي رسالة.
+  // إعادة الفتح من الشات (يدوية عبر بانر «relaunchBanner»): بعض العملاء تفتح
+  // التطبيق داخل webview فيها الوسيط (TelegramWebviewProxy) لكن دون بيانات
+  // الإطلاق (initData) فلا يمكن إرسال الفيديو. الرابط العميق
+  // t.me/?startapp= يعيد فتح التطبيق في سياق المحادثة فتصل البيانات، ولا
+  // تُرسَل أي رسالة في الشات. التحويل يدوي فقط (بلا تحويل تلقائي) حتى لا
+  // تتكرر حلقات الفتح/الإغلاق على العملاء التي لا تمرر البيانات.
   var DEEP_LINK = __DEEP_LINK_JSON__;
   var PAGE_SIZE = __PAGE_SIZE__;
   var state = { query: "", category: "", page: 0, loading: false, inflight: 0,

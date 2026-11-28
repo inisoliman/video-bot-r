@@ -45,17 +45,18 @@ def keyboard_payload(markup):
 
 
 class MenuMarkupTest(support.OfflineTestCase):
-    def test_private_menu_keeps_web_app_miniapp_button(self):
+    def test_private_menu_has_plain_text_miniapp_button(self):
         with support.env(**BASE_ENV):
             payload = keyboard_payload(helpers.main_menu(BOT_USERNAME))
         texts = [b["text"] for row in payload["keyboard"] for b in row]
         self.assertIn(MINIAPP_KEYBOARD_TEXT, texts)
         for text in MENU_TEXTS:
             self.assertIn(text, texts)
-        # حقل web_app الرسمي: يفتح التطبيق مباشرة داخل تيليجرام بلا رسالة
+        # زر نصي دائماً: الضغط يرسل النص فيرد البوت بزر web_app داخل رسالة
+        # (الخاص) — المسار الموثوق على كل الأجهزة
         button = next(b for row in payload["keyboard"]
                       for b in row if b.get("text") == MINIAPP_KEYBOARD_TEXT)
-        self.assertEqual(button.get("web_app"), {"url": f"{APP_URL}/app"})
+        self.assertNotIn("web_app", button)
 
     def test_group_menu_has_no_web_app_button(self):
         for chat_type in ("group", "supergroup"):
