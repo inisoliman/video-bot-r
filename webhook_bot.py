@@ -1232,27 +1232,31 @@ def telegram_file_proxy(file_path):
     except Exception as exc:  # noqa: BLE001 - فشل الشبكة لا يجب أن يُسرب التوكن
         logger.warning("Telegram file fetch failed: %s", type(exc).__name__)
         abort(502)
-    try:
-        if upstream.status_code != 200:
-            logger.warning("Telegram file fetch returned %s", upstream.status_code)
-            abort(502)
 
-        def _stream():
+    if upstream.status_code != 200:
+        logger.warning("Telegram file fetch returned %s", upstream.status_code)
+        upstream.close()
+        abort(502)
+
+    # الإغلاق بعد استهلاك التدفق بالكامل، لا قبله: إغلاق قبل قراءات
+    # ``iter_content`` يُفرغ الجسم ويعيد استجابة فارغة (200 بلا صورة).
+    def _stream():
+        try:
             for chunk in upstream.iter_content(chunk_size=65536):
                 if chunk:
                     yield chunk
+        finally:
+            upstream.close()
 
-        headers = {
-            "Content-Type": upstream.headers.get("Content-Type",
-                                                 "application/octet-stream"),
-            "Cache-Control": "private, max-age=300",
-        }
-        content_length = upstream.headers.get("Content-Length")
-        if content_length:
-            headers["Content-Length"] = content_length
-        return Response(_stream(), status=200, headers=headers)
-    finally:
-        upstream.close()
+    headers = {
+        "Content-Type": upstream.headers.get("Content-Type",
+                                             "application/octet-stream"),
+        "Cache-Control": "private, max-age=300",
+    }
+    content_length = upstream.headers.get("Content-Length")
+    if content_length:
+        headers["Content-Length"] = content_length
+    return Response(_stream(), status=200, headers=headers)
 
 
 @app.route("/admin/publish_commands", methods=["POST"])

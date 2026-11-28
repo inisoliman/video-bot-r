@@ -81,17 +81,23 @@ def _fake_upstream(body=b"", status=200, content_type="image/jpeg"):
 
         def __init__(self):
             self._headers = dict(headers)
+            self.closed = False
+            self.chunks_yielded = 0
 
         @property
         def headers(self):
             return self._headers
 
         def iter_content(self, chunk_size=8192):
+            if self.closed:
+                # يحاكي سلوك requests الحقيقي: إغلاق قبل القراءة يُفرغ التدفق
+                return
             for i in range(0, len(body), chunk_size):
+                self.chunks_yielded += 1
                 yield body[i:i + chunk_size]
 
         def close(self):
-            pass
+            self.closed = True
 
     return _Resp()
 
@@ -392,6 +398,24 @@ class GenerationRouteTest(WebhookTestBase):
             called_url = mocked.call_args[0][0]
             self.assertIn(BOT_TOKEN, called_url)
             self.assertIn("photos/file_1.jpg", called_url)
+
+    def test_telegram_file_proxy_closes_upstream_after_streaming(self):
+        """الإغلاق يكون بعد استهلاك التدفق، لا قبله (إلا عاد صورة فارغة).
+
+        إغلاق ``upstream.close()`` قبل قراءات ``iter_content`` يُفرغ الاستجابة
+        ويُعيد 200 بجسم فارغ — وهذا بالضبط ما كسر الصور المصغرة بعد التحديث.
+        """
+        fake_upstream = _fake_upstream(b"jpeg-thumbnail-bytes")
+        with mock.patch("requests.get", return_value=fake_upstream):
+            response = self.client.get("/telegram_file/photos/file_1.jpg",
+                                       follow_redirects=False)
+            body = response.get_data()
+        self.assertEqual(response.status_code, 200)
+        # الجسم غير فارغ: الاستهلاك فعلاً بثّ المضمون
+        self.assertEqual(body, b"jpeg-thumbnail-bytes")
+        # الإغلاق سُجّل بعد توليد كل الشلطة، لا قبلها
+        self.assertEqual(fake_upstream.chunks_yielded, 1)
+        self.assertTrue(fake_upstream.closed)
 
     def test_telegram_file_proxy_rejects_unsafe_path(self):
         helper = self.module._is_unsafe_file_path
