@@ -45,7 +45,9 @@ _admin_notify_bot = None
 _NOTIFIED_KEYS = []
 # حد مقتطف الإشعار (مهروب قبل التقليم)
 ADMIN_ALERT_EXCERPT_LENGTH = 200
-PAGE_SIZE = getattr(db, 'VIDEOS_PER_PAGE', 10)
+# حجم صفحة القوائم (تعليقات/محادثات): يطابق حد db_manager.COMMENTS_PER_PAGE
+# حتى تتوافق أزرار «التالي» مع ما تعيده قاعدة البيانات فعلاً.
+PAGE_SIZE = getattr(db, 'COMMENTS_PER_PAGE', getattr(db, 'VIDEOS_PER_PAGE', 10))
 
 
 # ==============================================================================

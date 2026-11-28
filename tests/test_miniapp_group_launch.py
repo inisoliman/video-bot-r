@@ -54,7 +54,7 @@ WELCOME_LINES = (
     '🔍 <b>للبحث السريع عن الفيديوهات:</b>',
     '📝 <b>مثال:</b>',
     '💡 <b>نصيحة:</b>',
-    '⚡ هذه الرسالة ستُحذف تلقائياً بعد 30 دقيقة',
+    '⚡ هذه الرسالة ستُحذف تلقائياً بعد ساعة',
 )
 SECRETS = ('123456:TEST-TOKEN-NOT-REAL', 'BROWSER-CHECK', 'MANAGEMENT_TOKEN',
            'initData=', 'tgWebAppData', 'hash=', 'signature=', 'SECRET_TWA')
@@ -385,9 +385,9 @@ class GroupWelcomeButtonTest(LibraryLaunchBase):
         self.assertEqual(buttons[0]['url'], GROUP_LINK)
         self.assertNotIn('web_app', buttons[0])
         self.assertNotIn('callback_data', buttons[0])
-        # خيط الحذف بعد 30 دقيقة يبقى مجدولاً كما هو
-        self.assertEqual(len(_FakeThread.started), 1)
-        self.assertTrue(_FakeThread.started[0].daemon)
+        # الحذف لم يعد خيطاً داخل العملية (يموت عند إعادة التشغيل): يعتمد
+        # الإنتاج على طابور group_message_cleanup الدائم، فلا يُشغَّل أي خيط هنا.
+        self.assertEqual(len(_FakeThread.started), 0)
         self.assert_no_secrets()
 
     def test_supergroup_welcome_matches_group(self):
@@ -419,7 +419,7 @@ class GroupWelcomeButtonTest(LibraryLaunchBase):
         for line in WELCOME_LINES:
             self.assertIn(line, text)
         self.assertIsNone(kwargs.get('reply_markup'))
-        self.assertEqual(len(_FakeThread.started), 1)
+        self.assertEqual(len(_FakeThread.started), 0)
 
     def test_other_new_members_get_no_welcome(self):
         with support.env(APP_URL=APP_URL), ScopedEnv(MINIAPP_BOT_USERNAME=BOT_USERNAME):

@@ -1299,6 +1299,9 @@ def _json(payload, status=200, cache=True):
     response.status_code = status
     response.headers["Cache-Control"] = API_CACHE_CONTROL if cache else NO_CACHE_CONTROL
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "frame-ancestors 'self' https://web.telegram.org https://telegram.org;"
+    )
     return response
 
 
@@ -1583,7 +1586,12 @@ def _html(body, status=200):
     response.headers["Cache-Control"] = "private, max-age=60"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    # X-Frame-Options يُهمَل في الـ modals/webviews؛ frame-ancestors هو المعيار
+    # الحديث (ويسمح لتيليجرام بتأطير الواجهة مع منع التأطير من أي طرف آخر).
+    response.headers.pop("X-Frame-Options", None)
+    response.headers["Content-Security-Policy"] = (
+        "frame-ancestors 'self' https://web.telegram.org https://telegram.org;"
+    )
     return response
 
 

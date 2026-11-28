@@ -137,7 +137,7 @@ def audit_table_structure(cur, table_name):
     try:
         cur.execute(f"SELECT COUNT(*) FROM {table_name}")
         row_count = cur.fetchone()[0]
-    except:
+    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
         row_count = 0
     
     return {

@@ -3,7 +3,6 @@
 import telebot
 from telebot import types
 import logging
-import threading
 from html import escape as html_escape
 
 from .user_handlers import build_group_library_markup
@@ -38,7 +37,7 @@ def register(bot, admin_ids):
                     f"<code>@{bot_username} أكشن</code>\n"
                     f"<code>@{bot_username} كوميدي</code>\n\n"
                     "💡 <b>نصيحة:</b> يمكنك البحث في أي محادثة بدون إضافتي كعضو!\n\n"
-                    "⚡ هذه الرسالة ستُحذف تلقائياً بعد 30 دقيقة"
+                    "⚡ هذه الرسالة ستُحذف تلقائياً بعد ساعة"
                 )
                 # زر web_app لا يعمل في الجروبات: رابط التطبيق المصغّر الرئيسي بزر URL
                 # عادي، ويُترك الزر كلياً إذا لم يمكن بناء رابط صالح
@@ -61,18 +60,8 @@ def register(bot, admin_ids):
                         parse_mode="HTML"
                     )
                 
-                # حذف الرسالة بعد 30 دقيقة
-                def delete_message_later():
-                    try:
-                        import time
-                        time.sleep(1800)  # 30 دقيقة
-                        bot.delete_message(message.chat.id, sent_message.message_id)
-                        logger.info(f"Deleted welcome message in group {message.chat.id}")
-                    except Exception as e:
-                        logger.error(f"Could not delete welcome message: {e}")
-                
-                # تشغيل في thread منفصل
-                threading.Thread(target=delete_message_later, daemon=True).start()
+                # الحذف بعد ساعة يتم عبر طابور group_message_cleanup الدائم
+                # (GroupCleanupBot يسجّل رسائل البوت في الجروبات تلقائياً).
                 
                 logger.info(f"Bot added to group {message.chat.id} ({message.chat.title})")
                 
@@ -87,7 +76,6 @@ def register(bot, admin_ids):
         """
         try:
             bot_info = bot.get_me()
-            is_group = message.chat.type in ['group', 'supergroup']
             bot_username = html_escape(str(getattr(bot_info, "username", "") or ""))
             
             help_text = (
@@ -111,26 +99,14 @@ def register(bot, admin_ids):
                 "لا! يمكنك البحث في أي محادثة بدون إضافتي كعضو"
             )
             
-            sent_message = bot.send_message(
+            bot.send_message(
                 message.chat.id,
                 help_text,
                 parse_mode="HTML"
             )
             
-            # حذف الرسالة بعد 30 دقيقة في الجروبات فقط
-            if is_group:
-                def delete_help_later():
-                    try:
-                        import time
-                        time.sleep(1800)  # 30 دقيقة
-                        bot.delete_message(message.chat.id, sent_message.message_id)
-                        # حذف رسالة الأمر أيضاً
-                        bot.delete_message(message.chat.id, message.message_id)
-                        logger.info(f"Deleted help message in group {message.chat.id}")
-                    except Exception as e:
-                        logger.error(f"Could not delete help message: {e}")
-                
-                threading.Thread(target=delete_help_later, daemon=True).start()
+            # الحذف بعد ساعة يتم عبر طابور group_message_cleanup الدائم.
+            # لا تُحذف رسالة العضو التي أرسلت الأمر: الطابور يسجّل رسائل البوت فقط.
             
         except Exception as e:
             logger.error(f"Error in handle_search_help: {e}", exc_info=True)

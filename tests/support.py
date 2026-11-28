@@ -195,19 +195,29 @@ class FakeDb:
 
 
 class ScriptedExecuteQuery:
+    """يسكربت استدعاءات طبقة القاعدة (execute_query وexecute_query_strict).
+
+    القارئون «الحرجون» يقرؤون عبر المسار الصارم، لذا يجب أن يغطي المساعد
+    الدالتين معاً وإلا هربت الاستدعاءات الصارمة إلى التنفيذ الحقيقي (ويفشل بلا
+    قاعدة بيانات). الترتيب: نفس السكربت (فهرس الاستدعاء) للكل.
+    """
+
     def __init__(self, module):
         self.module = module
         self.original = module.execute_query
+        self.original_strict = module.execute_query_strict
         self.calls = []
         self.script = {}
         self.fail = None
 
     def install(self):
         self.module.execute_query = self
+        self.module.execute_query_strict = self
         return self
 
     def restore(self):
         self.module.execute_query = self.original
+        self.module.execute_query_strict = self.original_strict
 
     def __call__(self, query, params=None, fetch=None, commit=False):
         index = len(self.calls)

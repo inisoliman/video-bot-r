@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 DB_POOL_MIN = int(os.environ.get('DB_POOL_MIN', '2'))  # زيادة الحد الأدنى
 DB_POOL_MAX = int(os.environ.get('DB_POOL_MAX', '20'))
 
-VIDEOS_PER_PAGE = 10
+VIDEOS_PER_PAGE = 10  # صفحة الفيديوهات (بحث/مكتبة)
+COMMENTS_PER_PAGE = int(os.environ.get('COMMENTS_PER_PAGE', '10'))  # صفحة التعليقات (بحدّ مستقل عن الفيديوهات)
 CALLBACK_DELIMITER = "::"
 admin_steps = {}
 user_last_search = {}
@@ -137,6 +138,37 @@ def _thread_schema_statements():
             'video_comment_messages_idx',
             "CREATE INDEX IF NOT EXISTS video_comment_messages_comment_idx "
             "ON video_comment_messages (comment_id, id)"
+        ),
+    ]
+
+
+# طابور حذف رسائل البوت في الجروبات (إضافي فقط، لا يمس أي جدول قائم).
+# كل صف = رسالة واحدة يرسلها البوت إلى group/supergroup، مع موعد حذفها.
+GROUP_CLEANUP_TABLE = 'group_message_cleanup'
+GROUP_CLEANUP_TABLE_DDL = """
+    CREATE TABLE IF NOT EXISTS group_message_cleanup (
+        id SERIAL PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        message_id BIGINT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'message',
+        delete_at TIMESTAMP NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (chat_id, message_id)
+    )
+"""
+
+
+def _group_cleanup_schema_statements():
+    """DDL إضافي متكرر التنفيذ لطابور حذف رسائل الجروبات."""
+    return [
+        (GROUP_CLEANUP_TABLE, GROUP_CLEANUP_TABLE_DDL),
+        (
+            'group_message_cleanup_due_idx',
+            "CREATE INDEX IF NOT EXISTS group_message_cleanup_due_idx "
+            "ON group_message_cleanup (status, delete_at)"
         ),
     ]
 
@@ -308,6 +340,11 @@ def _run_additive_schema(cursor):
     for object_name, statement in _thread_schema_statements():
         cursor.execute(statement)
         logger.info("Thread schema ensured: %s", object_name)
+
+    # طابور حذف رسائل البوت في الجروبات (مستقل تماماً عن جداول المحتوى)
+    for object_name, statement in _group_cleanup_schema_statements():
+        cursor.execute(statement)
+        logger.info("Group cleanup schema ensured: %s", object_name)
 
     ensure_thread_legacy_unique_index(cursor)
     return import_legacy_comment_history(cursor)
@@ -1113,15 +1150,15 @@ def get_all_comments(page=0, unread_only=False):
     Returns:
         tuple: (قائمة التعليقات، العدد الإجمالي)
     """
-    offset = page * VIDEOS_PER_PAGE
+    offset = page * COMMENTS_PER_PAGE
     
     where_clause = "WHERE c.is_read = FALSE" if unread_only else ""
     
     comments_query = _comment_with_video_select(where_clause, "ORDER BY c.created_at DESC") + "LIMIT %s OFFSET %s"
-    comments = execute_query(comments_query, (VIDEOS_PER_PAGE, offset), fetch="all")
+    comments = execute_query_strict(comments_query, (COMMENTS_PER_PAGE, offset), fetch="all")
     
     count_query = f"SELECT COUNT(*) as count FROM video_comments c {where_clause}"
-    total = execute_query(count_query, fetch="one")
+    total = execute_query_strict(count_query, fetch="one")
     
     return comments, row_count(total)
 
@@ -1136,15 +1173,15 @@ def get_user_comments(user_id, page=0):
     Returns:
         tuple: (قائمة التعليقات، العدد الإجمالي)
     """
-    offset = page * VIDEOS_PER_PAGE
+    offset = page * COMMENTS_PER_PAGE
     
     comments_query = _comment_with_video_select(
         "WHERE c.user_id = %s",
         "ORDER BY COALESCE(c.thread_updated_at, c.created_at) DESC, c.id DESC"
     ) + " LIMIT %s OFFSET %s"
-    comments = execute_query(comments_query, (user_id, VIDEOS_PER_PAGE, offset), fetch="all")
+    comments = execute_query_strict(comments_query, (user_id, COMMENTS_PER_PAGE, offset), fetch="all")
     
-    total = execute_query("SELECT COUNT(*) as count FROM video_comments WHERE user_id = %s", (user_id,), fetch="one")
+    total = execute_query_strict("SELECT COUNT(*) as count FROM video_comments WHERE user_id = %s", (user_id,), fetch="one")
     
     return comments, row_count(total)
 
@@ -1772,3 +1809,108 @@ def get_default_thumbnail():
 def ensure_schema():
     """Alias لـ verify_and_repair_schema - للتوافق مع السكريبات الخارجية"""
     return verify_and_repair_schema()
+
+
+# ==============================================================================
+# طابور حذف رسائل البوت في الجروبات
+# ==============================================================================
+
+def enqueue_group_message_deletion(chat_id, message_id, delay_seconds, kind='message'):
+    """جدولة حذف رسالة أرسلها البوت إلى جروب بعد ``delay_seconds``.
+
+    الحساب على ساعة قاعدة البيانات (CURRENT_TIMESTAMP) لا على ساعة العملية،
+    فلا يفسد الموعد فرق التوقيت أو إعادة التشغيل. التكرار لنفس الرسالة يحدّث
+    الموعد بدل إنشاء صفوف مكررة.
+    """
+    query = """
+        INSERT INTO group_message_cleanup (chat_id, message_id, kind, delete_at)
+        VALUES (%s, %s, %s, CURRENT_TIMESTAMP + INTERVAL %s)
+        ON CONFLICT (chat_id, message_id) DO UPDATE SET
+            kind = EXCLUDED.kind,
+            delete_at = EXCLUDED.delete_at,
+            status = 'pending',
+            last_error = NULL
+        RETURNING id
+    """
+    row = execute_query_strict(
+        query, (chat_id, message_id, kind, f"{int(delay_seconds)} seconds"),
+        fetch="one", commit=True)
+    return row['id'] if row else None
+
+
+def mark_group_message_anchor(chat_id, message_id, delay_seconds):
+    """تثبيت رسالة الترحيب كـ«مرساة» تحمل لوحة الرد، مع موعد استبدالها.
+
+    تُدرَج إن لم تكن مسجّلة (مثلاً أُرسلت أثناء إيقاف الجدولة)، وتُعاد جدولتها
+    من جديد عند كل استبدال.
+    """
+    query = """
+        INSERT INTO group_message_cleanup (chat_id, message_id, kind, delete_at)
+        VALUES (%s, %s, 'anchor', CURRENT_TIMESTAMP + INTERVAL %s)
+        ON CONFLICT (chat_id, message_id) DO UPDATE SET
+            kind = 'anchor',
+            delete_at = EXCLUDED.delete_at,
+            status = 'pending',
+            last_error = NULL
+    """
+    return execute_query_strict(
+        query, (chat_id, message_id, f"{int(delay_seconds)} seconds"),
+        commit=True)
+
+
+def claim_due_group_deletions(limit=25):
+    """حجز دفعة مستحقة من الطابور (آمنة لأكثر من عامل عبر SKIP LOCKED)."""
+    query = """
+        WITH due AS (
+            SELECT id FROM group_message_cleanup
+            WHERE status = 'pending' AND delete_at <= CURRENT_TIMESTAMP
+            ORDER BY delete_at
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE group_message_cleanup AS g
+        SET status = 'deleting'
+        FROM due
+        WHERE g.id = due.id
+        RETURNING g.*
+    """
+    return execute_query_strict(query, (limit,), fetch="all", commit=True) or []
+
+
+def finish_group_deletion(row_id, status='done', error=None):
+    """إنهاء صف: done / skipped، مع سبب مختصر عند التخطي."""
+    return execute_query_strict(
+        "UPDATE group_message_cleanup SET status = %s, last_error = %s WHERE id = %s",
+        (status, (error or "")[:300], row_id), commit=True)
+
+
+def retry_group_deletion(row_id, retry_after_seconds, error=None):
+    """إعادة الصف للطابور بعد تأخير (429 أو خطأ مؤقت)، مع حد للمحاولات."""
+    return execute_query_strict(
+        "UPDATE group_message_cleanup SET status = 'pending', attempts = attempts + 1, "
+        "delete_at = CURRENT_TIMESTAMP + INTERVAL %s, last_error = %s WHERE id = %s",
+        (f"{max(1, int(retry_after_seconds))} seconds", (error or "")[:300], row_id),
+        commit=True)
+
+
+def requeue_stale_group_deletions():
+    """إرجاع الصفوف التي كانت قيد الحذف عند توقف العملية إلى الطابور."""
+    return execute_query_strict(
+        "UPDATE group_message_cleanup SET status = 'pending' WHERE status = 'deleting'",
+        commit=True)
+
+
+def cancel_pending_group_deletions():
+    """إلغاء كل المواعيد المعلّقة (عند إيقاف الميزة من لوحة الأدمن)."""
+    return execute_query_strict(
+        "UPDATE group_message_cleanup SET status = 'cancelled' "
+        "WHERE status IN ('pending', 'deleting')", commit=True)
+
+
+def purge_finished_group_deletions(days=7):
+    """تنظيف الصفوف المنتهية الأقدم من ``days`` كي يبقى الطابور صغيراً."""
+    return execute_query_strict(
+        "DELETE FROM group_message_cleanup "
+        "WHERE status IN ('done', 'skipped', 'cancelled') "
+        "AND created_at < CURRENT_TIMESTAMP - INTERVAL %s",
+        (f"{int(days)} days",), commit=True)

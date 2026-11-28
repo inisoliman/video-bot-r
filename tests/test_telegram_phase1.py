@@ -424,10 +424,6 @@ class GroupHtmlMessageTest(support.OfflineTestCase):
         super().setUp()
         self.bot = HandlerBot(SimpleNamespace(id=42, username="group_bot<&>",
                                               first_name="Bot"))
-        FakeThread.started = []
-        original_threading = group_handlers.threading
-        group_handlers.threading = SimpleNamespace(Thread=FakeThread)
-        self.addCleanup(setattr, group_handlers, "threading", original_threading)
         group_handlers.register(self.bot, ADMINS)
 
     def test_search_help_uses_html_and_escapes_bot_username(self):

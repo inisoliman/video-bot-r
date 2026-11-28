@@ -116,7 +116,7 @@ def fix_database_file_ids():
                     # حذف الرسالة المعاد توجيهها
                     try:
                         bot.delete_message(admin_id, forwarded.message_id)
-                    except:
+                    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                         pass
                     
                 except Exception as e:

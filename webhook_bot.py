@@ -13,7 +13,7 @@ import time
 from datetime import timedelta
 from functools import wraps
 from html import escape as html_escape
-from flask import Flask, request, jsonify, abort
+from flask import Flask, request, jsonify, abort, Response
 from werkzeug.exceptions import HTTPException
 import telebot
 from telebot.apihelper import ApiTelegramException
@@ -82,6 +82,16 @@ else:
     logger.warning("⚠️ No management credential configured; /set_webhook and /admin/* "
                    "will answer 503 (health and webhook are unaffected)")
 
+# تحذير صريح عند الإقلاع: بدون WEBHOOK_SECRET مضبوط يدوياً، لا يُتحقَّق من هوية
+# تيليجرام على مسار الـ webhook فيُقبل أي طلب يعرف الرابط. القيمة الافتراضية
+# (default_secret) لا تُرسل كـ secret_token ولا تُفحص، فهي ليست اعتماداً فعلياً.
+if not WEBHOOK_SECRET or WEBHOOK_SECRET == _DEFAULT_WEBHOOK_SECRET:
+    logger.warning(
+        "⚠️ WEBHOOK_SECRET is not set: webhook updates are NOT authenticated "
+        "(any caller that knows the URL can post updates). Set WEBHOOK_SECRET "
+        "in the Render environment to enable the X-Telegram-Bot-Api-Secret-Token check."
+    )
+
 # التحقق من المتغيرات المطلوبة
 missing_vars = []
 if not BOT_TOKEN: missing_vars.append("BOT_TOKEN")
@@ -116,7 +126,20 @@ except ValueError as e:
 
 # --- إعداد Flask والBot ---
 app = Flask(__name__)
-bot = telebot.TeleBot(BOT_TOKEN, parse_mode='HTML')
+# GroupCleanupBot يسجّل كل رسالة يرسلها البوت إلى الجروبات في طابور حذف دائم
+# (group_message_cleanup)، فلا تضيع المواعيد عند إعادة التشغيل ولا تلمس رسائل الأعضاء.
+from group_cleanup import GroupCleanup, GroupCleanupBot, set_anchor_sender, set_enabled_checker, start_group_cleanup
+bot = GroupCleanupBot(BOT_TOKEN, parse_mode='HTML')
+bot.cleanup = GroupCleanup(bot)
+# مرساة لوحة الرد: العامل يعيد إرسال رسالة الترحيب (بالأزرار) قبل حذف القديمة.
+# مفتاح الإيقاف يُقرأ من إعدادات الأدمن نفسها، فلا يوجد مساران مختلفان.
+from handlers.user_handlers import resend_group_welcome
+from handlers.group_settings import group_menu_autodelete_enabled
+set_anchor_sender(resend_group_welcome)
+set_enabled_checker(group_menu_autodelete_enabled)
+# حارس مؤازرة واحد (انظر init_bot): يمنع تسجيل المعالجات/بدء العمال مرتين
+# إذا استُدعيت التهيئة من __main__ ثم من hook في gunicorn داخل نفس العملية.
+_BOT_INIT_DONE = False
 
 # --- إعداد Rate Limiting ---
 # ملاحظة: لا يوجد حد افتراضي عام. الحد العام القديم ("50 per hour") كان يخنق حركة
@@ -220,7 +243,9 @@ def health():
             else:
                 db_status = "disconnected"
     except Exception as e:
-        db_status = f"error: {str(e)}"
+        # لا نُسرّب رسالة الاستدعاء الداخلية (قد تحتوي مضيف/مستخدم القاعدة)
+        logger.warning("Health DB check failed: %s", type(e).__name__)
+        db_status = f"error: {type(e).__name__}"
     
     return jsonify({
         "status": "ok",
@@ -504,7 +529,7 @@ def admin_update_thumbnails():
                                 # حذف الرسالة
                                 try:
                                     bot.delete_message(admin_id, sent_message.message_id)
-                                except:
+                                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                                     pass
                             
                             time.sleep(1)  # تأخير بسيط
@@ -536,7 +561,7 @@ def admin_update_thumbnails():
                         admin_id,
                         f"❌ حدث خطأ أثناء تحديث Thumbnails:\n{str(e)}"
                     )
-                except:
+                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                     pass
         
         # تشغيل في thread منفصل
@@ -978,7 +1003,7 @@ def admin_migrate_database():
             try:
                 cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
                 return cursor.fetchone()[0]
-            except:
+            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                 return 0
         
         def migrate_background():
@@ -1064,7 +1089,7 @@ def admin_migrate_database():
                 for seq in old_sequences:
                     try:
                         cursor.execute(f"DROP SEQUENCE IF EXISTS {seq} CASCADE")
-                    except:
+                    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                         pass
                 
                 conn.commit()
@@ -1090,7 +1115,7 @@ def admin_migrate_database():
                         f"❌ حدث خطأ أثناء الترحيل:\n<code>{html_escape(str(e))}</code>",
                         parse_mode="HTML"
                     )
-                except:
+                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                     pass
         
         # تشغيل في thread منفصل
@@ -1164,20 +1189,71 @@ def get_thumbnail(file_id):
         logger.error(f"Thumbnail fetch error for file_id={str(file_id)[:16]}...: {e}")
         abort(404)
 
+def _is_unsafe_file_path(file_path):
+    """رفض مسارات غير آمنة قبل استخدامها في بناء رابط تيليجرام.
+
+    نمنع العناصر النسبية ``..``، المسارات المطلقة، روابط خارجية (``://``)،
+    وحروف التحكم، حتى لا يستطيع العميل توجيه الطلب الخادمي إلى مسار مختلف.
+    """
+    if not file_path:
+        return True
+    if file_path.startswith("/"):
+        return True
+    if "://" in file_path:
+        return True
+    if ".." in file_path.split("/"):
+        return True
+    # أي حارف تحكم أو رموز استعلام/مقطع غير مقبولة داخل مسار ملف
+    for ch in file_path:
+        if ord(ch) < 0x20 or ch in ("?", "#", "%"):
+            return True
+    return False
+
+
 @app.route("/telegram_file/<path:file_path>", methods=["GET"])
 def telegram_file_proxy(file_path):
-    """وسيط بسيط يبني رابط ملف تيليجرام على الخادم (لا يظهر التوكن للعميل)."""
+    """وسيط يحمّل ملف تيليجرام على الخادم ويُعيد مضمونه بلا توكن للعميل.
+
+    بدلاً من إعادة توجيه 302 إلى ``api.telegram.org`` مع التوكن في ترويسة
+    ``Location`` (تسريب)، يحمّل الخادم الملف باستخدام التوكن وبثّ المضمون
+    للراعي. التوكن يبقى داخل الخادم فقط ولا يظهر في أي ترويسة أو رابط يصل
+    للعميل؛ فشل التحميل يُعيد 502 بلا أسرار.
+    """
+    if not BOT_TOKEN or not file_path:
+        abort(404)
+    if _is_unsafe_file_path(file_path):
+        abort(400)
+    from urllib.parse import quote
+    file_url = "https://api.telegram.org/file/bot{0}/{1}".format(
+        BOT_TOKEN, quote(file_path, safe="/"))
     try:
-        if not BOT_TOKEN or not file_path:
-            abort(404)
-        file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        from flask import redirect
-        response = redirect(file_url, code=302)
-        # لا نسمح بتخزين الروابط التي تحتوي التوكن وسيطياً
-        response.headers["Cache-Control"] = "private, max-age=300"
-        return response
-    except HTTPException:
-        raise
+        import requests
+        upstream = requests.get(file_url, timeout=30, stream=True)
+    except Exception as exc:  # noqa: BLE001 - فشل الشبكة لا يجب أن يُسرب التوكن
+        logger.warning("Telegram file fetch failed: %s", type(exc).__name__)
+        abort(502)
+    try:
+        if upstream.status_code != 200:
+            logger.warning("Telegram file fetch returned %s", upstream.status_code)
+            abort(502)
+
+        def _stream():
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if chunk:
+                    yield chunk
+
+        headers = {
+            "Content-Type": upstream.headers.get("Content-Type",
+                                                 "application/octet-stream"),
+            "Cache-Control": "private, max-age=300",
+        }
+        content_length = upstream.headers.get("Content-Length")
+        if content_length:
+            headers["Content-Length"] = content_length
+        return Response(_stream(), status=200, headers=headers)
+    finally:
+        upstream.close()
+
 
 @app.route("/admin/publish_commands", methods=["POST"])
 @management_route
@@ -1481,7 +1557,7 @@ def admin_fix_content_types():
                         # نحذف رسالة الاختبار فوراً
                         try:
                             bot.delete_message(admin_id, msg.message_id)
-                        except:
+                        except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                             pass
                             
                     except ApiTelegramException as e:
@@ -1905,7 +1981,7 @@ def admin_force_refresh_all_file_ids():
                         
                         try:
                             bot.delete_message(admin_id, forwarded.message_id)
-                        except:
+                        except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                             pass
                         
                         # تأخير الإيقاع العادي في مسار النجاح فقط (كما كان؛ لا نوم على الخطأ)
@@ -1960,7 +2036,7 @@ def admin_force_refresh_all_file_ids():
                         f"❌ حدث خطأ:\n<code>{html_escape(str(e))}</code>",
                         parse_mode="HTML"
                     )
-                except:
+                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                     pass
         
         thread = threading.Thread(target=refresh_background, daemon=True)
@@ -2016,6 +2092,11 @@ def _register_miniapp():
         return False
 
 def init_bot():
+    # idempotent: gunicorn preload=False + post_fork hook could call twice in one
+    # process (module import already triggers __main__ path in `python webhook_bot.py`).
+    global _BOT_INIT_DONE
+    if _BOT_INIT_DONE:
+        return True
     logger.info("🤖 Initializing bot...")
     _set_ready_state("initializing")
     
@@ -2064,6 +2145,18 @@ def init_bot():
         logger.error(f"❌ Webhook error: {e}")
         # لا نتوقف هنا، سيتم إعداده لاحقاً
     
+    # عامل حذف رسائل الجروبات: يبدأ بعد التأكد من وجود الجدول، ويستأنف من
+    # قاعدة البيانات أي موعد معلّق (حتى بعد إعادة التشغيل). فشل بدء العامل لا
+    # يمنع جهوزية البوت: الجدولة تبقى في قاعدة البيانات ويُستأنف في الجولة.
+    try:
+        # في الاختبارات يُستبدل bot بـ FakeBot بلا cleanup: نتجاهل البدء بهدوء
+        cleanup = getattr(bot, "cleanup", None)
+        if cleanup is not None:
+            start_group_cleanup(cleanup)
+    except Exception as e:
+        logger.warning(f"⚠️ Group cleanup worker failed to start: {type(e).__name__}: {e}")
+    
+    _BOT_INIT_DONE = True
     _set_ready_state("ready")
     logger.info("🚀 Bot initialization completed!")
     

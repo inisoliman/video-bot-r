@@ -70,7 +70,7 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
             logger.error(f"Video {video_id}: send_video did not return a video object")
             try:
                 bot.delete_message(admin_id, sent_msg.message_id)
-            except:
+            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                 pass
             return 'error'
         
@@ -91,7 +91,7 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
         # 6. حذف الرسالة المؤقتة من الأدمن
         try:
             bot.delete_message(admin_id, sent_msg.message_id)
-        except:
+        except Exception:  # noqa: BLE001 - لا نُخفي BaseException
             pass
         
         logger.info(f"✅ Video {video_id}: Converted to real VIDEO with thumb={new_thumb_id is not None}")

@@ -135,6 +135,43 @@ class ReportedHelpersTest(support.OfflineTestCase):
         self.assertTrue(all('RETURNING id' in sql for sql in calls))
 
 
+class CommentsStrictReadersTest(support.OfflineTestCase):
+    """قارئو التعليقات (أدمن/عضو) عبر المسار الصارم: فشل القاعدة يُرفع.
+
+    تحويلهما إلى execute_query_strict يمنع أن يظهر انقطاع القاعدة
+    للمستخدم على أنه «لا توجد محادثات» (قراءة فارغة خاطئة).
+    """
+
+    def _fail_strict(self):
+        original, restore = _db_attr_restore('execute_query_strict')
+        db_manager.execute_query_strict = _legacy_execute_query_would_return_empty
+        self.addCleanup(restore)
+
+    def test_admin_comments_raise_on_db_failure(self):
+        self._fail_strict()
+        with self.assertRaises(psycopg2.OperationalError):
+            db_manager.get_all_comments(0, unread_only=False)
+
+    def test_member_comments_raise_on_db_failure(self):
+        self._fail_strict()
+        with self.assertRaises(psycopg2.OperationalError):
+            db_manager.get_user_comments(support.MEMBER_ID, 0)
+
+    def test_comment_readers_unchanged_on_success(self):
+        # نجاح القاعدة: القارئ يعيد نفس العقد (قائمة، عدّاد) دون استثناء.
+        original, restore = _db_attr_restore('execute_query_strict')
+        self.addCleanup(restore)
+
+        def fake(query, params=None, fetch=None, commit=False):
+            if fetch == "one":
+                return {'count': 1}
+            return [{'id': 7}]
+        db_manager.execute_query_strict = fake
+        comments, total = db_manager.get_all_comments(0, unread_only=False)
+        self.assertEqual(comments, [{'id': 7}])
+        self.assertEqual(total, 1)
+
+
 class FakeCursor:
     def __init__(self, conn):
         self.conn = conn

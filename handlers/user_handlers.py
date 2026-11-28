@@ -11,8 +11,6 @@ import logging
 import os
 import re
 import sys
-import threading
-import time
 from html import escape as html_escape
 from urllib.parse import quote
 from .button_styles import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS, inline_button
@@ -181,6 +179,38 @@ def build_group_library_markup():
     return keyboard
 
 
+def group_welcome_text(bot_username):
+    """نص ترحيب الجروب الموحّد: يستخدمه /start وعامل استبدال رسالة الترحيب."""
+    return (
+        "🎬 <b>مكتبة الفيديوهات</b>\n\n"
+        f"🔍 البحث: اكتب <code>@{html_escape(bot_username) or 'اسم البوت'} كلمة البحث</code>\n"
+        "📱 المكتبة: أرسل <code>/library</code> هنا\n\n"
+        "⬇️ استخدم الأزرار أدناه، أو ابدأ البوت في الخاص للمكتبة المصغّرة."
+    )
+
+
+def resend_group_welcome(bot, chat_id):
+    """إعادة إرسال رسالة الترحيب بلوحة الرد في جروب.
+
+    يستدعيها عامل الحذف الدائم قبل حذف الرسالة القديمة، فلا تختفي أزرار
+    الرد لحظة واحدة. تعيد كائن الرسالة الجديدة أو None عند الفشل.
+    """
+    try:
+        bot_info = bot.get_me()
+    except Exception as error:  # noqa: BLE001 - نرسل نصاً عاماً بلا اسم
+        logger.warning(
+            f"get_me failed for group welcome resend: {type(error).__name__}")
+        bot_info = None
+    uname = str(getattr(bot_info, "username", "") or "")
+    return bot.send_message(
+        chat_id,
+        group_welcome_text(uname),
+        parse_mode="HTML",
+        reply_markup=main_menu(uname, chat_type="group"),
+        disable_notification=True,
+    )
+
+
 def _registered_command_names(bot):
     """الأوامر المسجّلة فعلاً على bot (قراءة فقط؛ None إذا تعذّرت المعرفة).
 
@@ -311,12 +341,7 @@ def register(bot, channel_id, admin_ids):
         uname = str(getattr(bot_info, "username", "") or "")
         group_username = str(getattr(chat, "username", "") or "")
         title = html_escape(str(getattr(chat, "title", "") or "المحادثة الخاصة"))
-        welcome_text = (
-            "🎬 <b>مكتبة الفيديوهات</b>\n\n"
-            f"🔍 البحث: اكتب <code>@{html_escape(uname) or 'اسم البوت'} كلمة البحث</code>\n"
-            "📱 المكتبة: أرسل <code>/library</code> هنا\n\n"
-            "⬇️ استخدم الأزرار أدناه، أو ابدأ البوت في الخاص للمكتبة المصغّرة."
-        )
+        welcome_text = group_welcome_text(uname)
         # رسالة الترحيب تحمل لوحة الرد؛ تُحذف وتُعاد بعد ساعة مع بقية الرسائل
         welcome_msg = safe_reply(message, welcome_text, parse_mode="HTML",
                                  reply_markup=main_menu(uname, chat_type=chat_type))
@@ -328,34 +353,13 @@ def register(bot, channel_id, admin_ids):
         if markup is not None:
             private_btn_msg = safe_reply(message, f"▶️ اضغط الزر أدناه للانتقال إلى الخاص مع {title}:",
                        reply_markup=markup)
-        # حذف رسائل القائمة بعد ساعة (3600 ثانية) ثم إعادة لوحة الرد
-        if (chat_id and (welcome_msg or inline_msg or private_btn_msg)
-                and group_menu_autodelete_enabled()):
-            def delete_menu_later():
-                try:
-                    time.sleep(3600)  # ساعة واحدة
-                except Exception:
-                    return
-                # كل حذف مستقل: فشل رسالة لا يمنع حذف الباقي ولا إعادة اللوحة
-                for sent in (inline_msg, private_btn_msg, welcome_msg):
-                    if not sent:
-                        continue
-                    try:
-                        bot.delete_message(chat_id, sent.message_id)
-                    except Exception as exc:
-                        logger.warning(
-                            f"Could not delete group menu message: {type(exc).__name__}")
-                try:
-                    bot.send_message(
-                        chat_id, welcome_text, parse_mode="HTML",
-                        reply_markup=main_menu(uname, chat_type=chat_type),
-                        disable_notification=True)
-                    logger.info(
-                        f"Deleted group menu messages and restored the reply keyboard in {chat_id}")
-                except Exception as exc:
-                    logger.warning(
-                        f"Could not restore group reply keyboard: {type(exc).__name__}")
-            threading.Thread(target=delete_menu_later, daemon=True).start()
+        # رسالة الترحيب هي «المرساة»: عامل الحذف يستبدلها (إرسال ثم حذف) كل ساعة
+        # حتى تبقى لوحة الرد ظاهرة دائماً. بقية رسائل البوت تُسجَّل تلقائياً عند
+        # الإرسال (GroupCleanupBot)، فلم تعد هناك خيوط نوم تضيع عند إعادة التشغيل.
+        if chat_id and welcome_msg and group_menu_autodelete_enabled():
+            cleanup = getattr(bot, "cleanup", None)
+            if cleanup is not None and hasattr(cleanup, "mark_anchor"):
+                cleanup.mark_anchor(chat_id, welcome_msg.message_id)
 
     @bot.message_handler(commands=["start"])
     def start(message):
@@ -762,7 +766,7 @@ def register(bot, channel_id, admin_ids):
                 # حذف الرسالة الموجهة
                 try:
                     bot.delete_message(admin_id, forwarded.message_id)
-                except:
+                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                     pass
         except Exception as e:
             logger.warning(f"Could not refine metadata via forward for message {message.message_id}: {e}")

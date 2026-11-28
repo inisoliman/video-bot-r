@@ -40,6 +40,9 @@ ADMIN_IDS = [int(x.strip()) for x in ADMIN_IDS_STR.split(',') if x.strip().isdig
 # ==============================================================================
 WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', 'default_secret')
 APP_URL = os.environ.get('APP_URL') or os.environ.get('BASE_URL')
+# صفحة المشاهدة العامّة (مستضافة خارجياً، مثلاً هوستنجر). تُستخدم في
+# stream_utils.build_hostinger_watch_url؛ عند غيابها يُعاد None بلا انهيار.
+PUBLIC_STREAM_PAGE_URL = os.environ.get('PUBLIC_STREAM_PAGE_URL')
 PORT = int(os.environ.get('PORT', '10000'))
 
 # ==============================================================================

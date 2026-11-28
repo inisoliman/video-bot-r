@@ -285,7 +285,10 @@ class PageTest(MiniAppTestBase):
     def test_page_response_headers(self):
         response = self.client.get("/app")
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
-        self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
+        csp = response.headers.get("Content-Security-Policy", "")
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertIn("https://web.telegram.org", csp)
+        self.assertNotIn("X-Frame-Options", response.headers)
         self.assertIn("private", response.headers["Cache-Control"])
 
 

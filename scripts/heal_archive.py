@@ -89,7 +89,7 @@ def run_heal_archive(bot, chat_id, message_id):
             # حذف الرسالة الموجهة فوراً
             try:
                 bot.delete_message(admin_id, forwarded.message_id)
-            except:
+            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                 pass
                 
             fixed_count += 1

@@ -15,6 +15,7 @@ import json
 import logging
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 BOT_TOKEN = "123456:SECRET-BOT-TOKEN"
 APP_URL = "https://example.onrender.com"
@@ -62,6 +63,37 @@ def fresh_module(**env_values):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def _fake_upstream(body=b"", status=200, content_type="image/jpeg"):
+    """محاكاة استجابة requests (تدفق) يستخدمها وسميت الملفات.
+
+    ``iter_content`` يعيد شلطة، و``close`` بلا عمل، وترويسة طول المحتوى تُحسب.
+    """
+    headers = {}
+    if content_type:
+        headers["Content-Type"] = content_type
+    if body and "Content-Length" not in headers:
+        headers["Content-Length"] = str(len(body))
+
+    class _Resp:
+        status_code = status
+
+        def __init__(self):
+            self._headers = dict(headers)
+
+        @property
+        def headers(self):
+            return self._headers
+
+        def iter_content(self, chunk_size=8192):
+            for i in range(0, len(body), chunk_size):
+                yield body[i:i + chunk_size]
+
+        def close(self):
+            pass
+
+    return _Resp()
 
 
 class CapturedLogs:
@@ -338,13 +370,58 @@ class GenerationRouteTest(WebhookTestBase):
         self.assertIn("/telegram_file/", location)
         self.assertNotIn("SECRET-BOT-TOKEN", response.get_data(as_text=True))
 
-    def test_telegram_file_proxy_builds_url_server_side(self):
-        response = self.client.get("/telegram_file/photos/file_1.jpg", follow_redirects=False)
-        self.assertEqual(response.status_code, 302)
-        location = response.headers["Location"]
-        self.assertTrue(location.startswith("https://api.telegram.org/file/bot"))
-        self.assertIn("photos/file_1.jpg", location)
-        self.assertIn("private", response.headers["Cache-Control"])
+    def test_telegram_file_proxy_streams_bytes_without_exposing_token(self):
+        """الوسيط يحمّل الملف من الخادم ويعيد مضمونه؛ التوكن لا يظهر إطلاقاً.
+
+        لا إعادة توجيه 302 إلى api.telegram.org بالتوكن في Location، بل بث 200
+        لجسم الملف. نفحص أن التوكن غير موجود في أي ترويسة أو في الجسم.
+        """
+        fake_upstream = _fake_upstream(b"png-bytes")
+        with mock.patch("requests.get", return_value=fake_upstream) as mocked:
+            response = self.client.get("/telegram_file/photos/file_1.jpg",
+                                       follow_redirects=False)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_data(), b"png-bytes")
+            self.assertEqual(response.headers["Content-Type"], "image/jpeg")
+            self.assertIn("private", response.headers["Cache-Control"])
+            # التوكن لا يظهر في أي ترويسة يستقبلها العميل
+            for value in response.headers.values():
+                self.assertNotIn(BOT_TOKEN, str(value))
+            self.assertNotIn(BOT_TOKEN, response.get_data(as_text=True))
+            # الرابط الخادمي فعلًا يضمّن التوكن (جانب داخلي فقط)
+            called_url = mocked.call_args[0][0]
+            self.assertIn(BOT_TOKEN, called_url)
+            self.assertIn("photos/file_1.jpg", called_url)
+
+    def test_telegram_file_proxy_rejects_unsafe_path(self):
+        helper = self.module._is_unsafe_file_path
+        # منطق الرفض المباشر
+        self.assertTrue(helper("../secret"))          # تسلل خارجي
+        self.assertTrue(helper("/photos/x.jpg"))      # مسار مطلق
+        self.assertTrue(helper("https://evil/x"))     # رابط خارجي (://)
+        self.assertTrue(helper("a/../b"))             # تسلل داخلي
+        self.assertTrue(helper("a?b"))                # رموز استعلام
+        self.assertTrue(helper("%ff"))               # ترميز مشبوه
+        self.assertTrue(helper(""))
+        self.assertFalse(helper("photos/file_1.jpg"))  # آمن
+        # عبر HTTP: التسلل يُرفوض بـ 400 قبل أي تحميل
+        response = self.client.get("/telegram_file/../secret",
+                                   follow_redirects=False)
+        self.assertEqual(response.status_code, 400)
+
+    def test_telegram_file_proxy_upstream_failure_is_502(self):
+        fake = _fake_upstream(b"x", status=404)
+        with mock.patch("requests.get", return_value=fake):
+            response = self.client.get("/telegram_file/photos/file_1.jpg")
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn(BOT_TOKEN, response.get_data(as_text=True))
+
+    def test_telegram_file_proxy_network_error_is_502(self):
+        import requests
+        with mock.patch("requests.get", side_effect=requests.exceptions.ConnectionError("down")):
+            response = self.client.get("/telegram_file/photos/file_1.jpg")
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn(BOT_TOKEN, response.get_data(as_text=True))
 
     def test_thumbnail_failure_is_404_not_500(self):
         def boom(file_id):

@@ -82,7 +82,7 @@ def extract_thumbnails_from_channel():
                     # حذف الرسالة المعاد توجيهها فوراً
                     try:
                         bot.delete_message(video['chat_id'], message.message_id)
-                    except:
+                    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                         pass
                     
                 except Exception as e:

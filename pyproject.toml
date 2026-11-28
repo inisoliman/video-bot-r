@@ -1,17 +1,24 @@
 [project]
-name = "workspace"
-version = "0.1.0"
-description = ""
+name = "video-bot-r"
+version = "2.0.0"
+description = "Telegram video-archive bot (webhook, Mini App library, PostgreSQL)"
 authors = [
-    {name = "inisoliman",email = "one4vc@gmail.com"}
+    {name = "inisoliman", email = "one4vc@gmail.com"}
 ]
 readme = "README.md"
 requires-python = ">=3.11"
+# ملاحظة: requirements.txt هو مصدر الحقيقة للإنتاج (يقرأه build.sh و Render).
+# هذه القائمة تُحدَّث بالتوازي معه؛ أي تثبيت فعلي يمر على requirements.txt.
 dependencies = [
-    "pytelegrambotapi (>=4.33.0,<5.0.0)",
-    "psycopg2-binary (>=2.9.10,<3.0.0)",
-    "pymediainfo (>=7.0.1,<8.0.0)",
-    "flask (>=3.1.2,<4.0.0)"
+    "PyTelegramBotAPI (==4.37.1)",
+    "psycopg2-binary (==2.9.11)",
+    "pymediainfo (==7.0.1)",
+    "Flask (==3.1.2)",
+    "Flask-Limiter (==3.5.0)",
+    "gunicorn (==23.0.0)",
+    "psutil (==7.1.3)",
+    "requests (==2.32.5)",
+    "python-dotenv (==1.2.1)",
 ]
 
 
