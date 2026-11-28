@@ -221,12 +221,16 @@ def list_videos(bot, message, edit_message=None, parent_id=None):
 
 
 def main_menu(bot_username=None, chat_type="private"):
-    """لوحة الأزرار الرئيسية (reply keyboard) — في المحادثة الخاصة فقط.
+    """لوحة الأزرار الرئيسية (reply keyboard).
 
-    ``chat_type`` غير الخاص يعيد نسخة بلا زر ``web_app``: تيليجرام يرفض أي زر
-    ``web_app`` خارج الخاص برسالة 400 فيُسقط الإرسال كله (كان يمنع CTA-group من
-    الظهور). لوحة الرد نفسها ليست UI المطلوب في الجروبات — الجروب يستخدم أزرار
-    Inline (inline_main_menu).
+    في الخاص: زر الميني أب يحمل حقل ``web_app`` الرسمي على ``KeyboardButton``
+    فيفتحه العميل الداعم مباشرة داخل تيليجرام بلا أي رسالة في الشات. العميل
+    الذي لا يدعم الحقل يرسل النص مكانه، فيعالجه ``handle_miniapp_button``
+    بالمسار الاحتياطي (زر ``web_app`` داخل رسالة — نفس مسار /library).
+
+    في غير الخاص: ``chat_type`` غير الخاص يعيد نسخة بلا حقل ``web_app``:
+    تيليجرام يرفض حقل ``web_app`` في لوحة الرد خارج الخاص برسالة 400 فيُسقط
+    الإرسال كله (كان يمنع CTA-group من الظهور)، والزر هناك يبقى نصياً.
     """
     in_private = (chat_type or "private") == "private"
     markup = ReplyKeyboardMarkup(
@@ -248,20 +252,23 @@ def main_menu(bot_username=None, chat_type="private"):
         keyboard_button("🍿 اقترح لي فيلم 🟣", STYLE_SUCCESS),
         keyboard_button("🔍 بحث 🟠", STYLE_PRIMARY)
     )
-    # زر التطبيق المصغّر: زر نصي دائماً — لا ``web_app`` في لوحة الرد.
-    #
-    # سبب مقصود: العميل (خصوصاً Telegram Desktop) يفتح أزرار ``web_app`` في لوحة
-    # الرد في متصفح خارجي، فلا يوجد ``TelegramWebviewProxy`` ولا ``initData``،
-    # فتفشل إرسال الفيديو برسالة «افتح المكتبة من داخل تيليجرام». زر ``web_app``
-    # داخل رسالة (InlineKeyboardButton) هو المسار الموثوق على كل العملاء.
-    # لذلك الضغط هنا يرسل النص، و``handle_miniapp_button`` يرد برسالة المكتبة
-    # نفسها التي يرسلها /library.
-    miniapp_ready = False
+    # زر التطبيق المصغّر:
+    # - في الخاص: حقل ``web_app`` الرسمي على زر لوحة الرد — يفتحه العميل الداعم
+    #   مباشرة داخل تيليجرام بلا رسالة في الشات، والعميل غير الداعم يرسل النص
+    #   فيعالجه ``handle_miniapp_button`` بالمسار الاحتياطي (زر ``web_app`` داخل
+    #   رسالة، نفس مسار /library).
+    # - في غير الخاص: تيليجرام يرفض حقل ``web_app`` في لوحة الرد خارج الخاص
+    #   (400) فتُسقط الرسالة كلها، لذلك يبقى الزر نصياً ويُعالَج بالرد على النص.
+    miniapp_url_value = None
     try:
-        miniapp_ready = bool(miniapp_url())
+        miniapp_url_value = miniapp_url()
     except Exception as exc:
         logger.warning(f"Mini App keyboard button skipped: {type(exc).__name__}")
-    if miniapp_ready or not in_private:
+    if in_private:
+        if miniapp_url_value:
+            markup.row(web_app_keyboard_button(MINIAPP_KEYBOARD_TEXT,
+                                               miniapp_url_value, STYLE_PRIMARY))
+    else:
         markup.row(keyboard_button(MINIAPP_KEYBOARD_TEXT, STYLE_PRIMARY))
 
     return markup

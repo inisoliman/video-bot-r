@@ -52,6 +52,10 @@ class MenuMarkupTest(support.OfflineTestCase):
         self.assertIn(MINIAPP_KEYBOARD_TEXT, texts)
         for text in MENU_TEXTS:
             self.assertIn(text, texts)
+        # حقل web_app الرسمي: يفتح التطبيق مباشرة داخل تيليجرام بلا رسالة
+        button = next(b for row in payload["keyboard"]
+                      for b in row if b.get("text") == MINIAPP_KEYBOARD_TEXT)
+        self.assertEqual(button.get("web_app"), {"url": f"{APP_URL}/app"})
 
     def test_group_menu_has_no_web_app_button(self):
         for chat_type in ("group", "supergroup"):

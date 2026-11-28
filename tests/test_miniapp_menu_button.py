@@ -120,22 +120,34 @@ class MenuKeyboardTest(support.OfflineTestCase):
         return [button for row in keyboard_json["keyboard"] for button in row
                 if button.get("text") == MINIAPP_KEYBOARD_TEXT]
 
-    def test_menu_button_is_plain_text_not_web_app(self):
-        """زر لوحة الرد نصي: ``web_app`` فيها يفتح متصفحاً خارجياً بلا initData.
+    def test_menu_button_is_web_app_in_private(self):
+        """زر لوحة الرد في الخاص يحمل الحقل الرسمي ``web_app``: يفتح المكتبة
+        مباشرة داخل تيليجرام بلا رسالة في الشات.
 
-        المسار الموثوق هو زر ``web_app`` داخل رسالة يرسلها البوت رداً على النص
-        (نفس مسار /library). انظر handle_miniapp_button.
+        العميل غير الداعم يرسل النص مكان الحقل، فيعالجه
+        ``handle_miniapp_button`` بالمسار الاحتياطي (زر ``web_app`` داخل رسالة —
+        نفس مسار /library). انظر handle_miniapp_button.
         """
         with support.env(**BASE_ENV):
             keyboard = self.menu_json()["keyboard"]
         buttons = self.miniapp_buttons({"keyboard": keyboard})
         self.assertEqual(len(buttons), 1)
-        self.assertNotIn("web_app", buttons[0],
-                         "reply keyboard must not carry web_app: it opens externally")
+        self.assertEqual(buttons[0].get("web_app"), {"url": f"{APP_URL}/app"})
         self.assertNotIn("request_contact", buttons[0])
         # الزر في صفّه وحده
         self.assertEqual(len([row for row in keyboard
                               if any(b.get("text") == MINIAPP_KEYBOARD_TEXT for b in row)]), 1)
+
+    def test_group_menu_button_is_plain_text(self):
+        """في الجروب يبقى الزر نصياً: تيليجرام يرفض حقل ``web_app`` في لوحة
+        الرد خارج الخاص (400).
+        """
+        with support.env(**BASE_ENV):
+            keyboard = json.loads(
+                helpers.main_menu(BOT_USERNAME, chat_type="group").to_json())["keyboard"]
+        buttons = self.miniapp_buttons({"keyboard": keyboard})
+        self.assertEqual(len(buttons), 1)
+        self.assertNotIn("web_app", buttons[0])
 
     def test_no_miniapp_button_without_https(self):
         for env_values in (dict(BASE_ENV, APP_URL="http://insecure.example"),
@@ -230,10 +242,8 @@ class GroupButtonPressTest(support.OfflineTestCase):
                 self.assertNotIn("reply_markup", kwargs)
 
     def test_private_press_sends_the_web_app_button(self):
-        """الضغط في الخاص يرد بزر web_app داخل رسالة — نفس مسار /library.
-
-        هذا هو المسار الذي يعمل: زر ``web_app`` في لوحة الرد كان يفتح متصفحاً
-        خارجياً بلا ``initData`` على Telegram Desktop.
+        """إذا أرسل العميل النص في الخاص (بدلاً من فتح حقل ``web_app``) يرد
+        بزر web_app داخل رسالة — المسار الاحتياطي، نفس مسار /library.
         """
         replies = self.press("private", chat_id=support.MEMBER_ID)
         self.assertEqual(len(replies), 1)

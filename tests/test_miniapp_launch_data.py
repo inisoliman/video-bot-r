@@ -96,7 +96,7 @@ class ReplyKeyboardContract(unittest.TestCase):
         cls.helpers = helpers
         cls.user_handlers = user_handlers
 
-    def test_main_menu_has_no_web_app_button(self):
+    def test_main_menu_web_app_button_is_miniapp_only(self):
         import json
         from handlers import helpers, button_styles
 
@@ -106,11 +106,11 @@ class ReplyKeyboardContract(unittest.TestCase):
         payload = json.loads(markup.to_json())
         buttons = [button for row in payload["keyboard"] for button in row]
         self.assertTrue(buttons)
-        for button in buttons:
-            self.assertNotIn("web_app", button,
-                             "reply keyboard web_app opens an external browser")
+        web_app_buttons = [button for button in buttons if "web_app" in button]
+        self.assertEqual(len(web_app_buttons), 1)
+        self.assertEqual(web_app_buttons[0]["text"], helpers.MINIAPP_KEYBOARD_TEXT)
 
-    def test_miniapp_text_button_is_a_plain_keyboard_button(self):
+    def test_miniapp_button_carries_the_web_app_field(self):
         import json
         from handlers import helpers
 
@@ -125,8 +125,9 @@ class ReplyKeyboardContract(unittest.TestCase):
         self.assertEqual(len(rows[0]), 1)
         button = rows[0][0]
         self.assertEqual(button["text"], helpers.MINIAPP_KEYBOARD_TEXT)
-        # نص فقط: لا web_app ولا أي حقل يفتح نافذة خارجية
-        self.assertNotIn("web_app", button)
+        # حقل web_app الرسمي: يفتح العميل الداعم التطبيق مباشرة بلا رسالة،
+        # والعميل غير الداعم يرسل النص فيعالجه المسار الاحتياطي
+        self.assertEqual(button["web_app"], {"url": "https://example.onrender.com/app"})
 
     def test_library_prompt_carries_the_web_app_button(self):
         from handlers import user_handlers
