@@ -205,14 +205,12 @@ class GroupStartButtonsTest(support.OfflineTestCase):
             captured[0](support.make_message(text="/start", chat_type="group",
                                              chat_id=GROUP_CHAT_ID))
         sends = [c for c in bot.calls if c[0] == "send_message"]
-        self.assertGreaterEqual(len(sends), 2)
+        # /start في الجروب يرسل رسالة الترحيب + زر الخاص (بدون قائمة Inline منفصلة)
+        self.assertGreaterEqual(len(sends), 1)
+        # رسالة الترحيب لا تحمل web_app في أي زر
         for _kind, _chat, _text, markup in sends:
             if isinstance(markup, types.ReplyKeyboardMarkup):
                 payload = keyboard_payload(markup)
                 for row in payload["keyboard"]:
                     for button in row:
                         self.assertNotIn("web_app", button)
-        markup = sends[1][3]
-        self.assertIsInstance(markup, types.InlineKeyboardMarkup)
-        payload = keyboard_payload(markup)
-        self.assertEqual(len(payload["inline_keyboard"]), 3)

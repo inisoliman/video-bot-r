@@ -24,7 +24,7 @@ from db_manager import (
 from .helpers import (
     main_menu, create_paginated_keyboard,
     create_video_action_keyboard, user_last_search, generate_grouping_key,
-    check_subscription, list_videos, link_bot_private, inline_main_menu
+    check_subscription, list_videos, link_bot_private
 )
 from . import comment_handlers  # إضافة معالجات التعليقات
 from . import ephemeral_messages
@@ -45,9 +45,9 @@ LIBRARY_BUTTON_TEXT = "📱 فتح مكتبة الفيديوهات"
 _INITDATA_QUERY_PARAM = "tgWebAppData"
 # تلميح الجروب في /library (صيغة ثابتة تُختبَر)
 GROUP_LIBRARY_HINT = (
-    "📱 مكتبة الفيديوهات متاحة في الخاص فقط، وهذه نسخة تصفح داخل الجروب:\n"
-    "👇 زر الرابط أدناه يفتحها هنا في هذه المحادثة (تصفح ومفضلة فقط).\n"
-    "⬆️ لإرسال فيديو إلى محادثتك استخدم زر المكتبة المثبَّت أسفل المحادثة."
+    "📱 مكتبة الفيديوهات:\n"
+    "👇 اضغط الزر أدناه لفتح المكتبة وتصفح الفيديوهات.\n"
+    "✉️ لإرسال فيديو إلى محادثتك الخاصة، افتح المكتبة واضغط زر 'فتح' على الفيديو."
 )
 # نفس التلميح حين يتعذّر بناء الرابط (اسم بوت غير صالح أو APP_URL بلا https)
 GROUP_LIBRARY_HINT_NO_LINK = (
@@ -95,7 +95,7 @@ LIBRARY_PROMPT_FALLBACK = ("📱 مكتبة الفيديوهات غير متاح
 
 
 def send_library_prompt(bot, message):
-    """يرسل زر ``web_app`` لفتح المكتبة في الخاص، أو نصاً بديلاً بلا زر.
+    """يرسل زر ``web_app`` أو رابط ``t.me`` البديل، أو نصاً عند تعذّر كليهما.
 
     نقطة واحدة يستخدمها أمر /library وزر لوحة الرد النصي: يوصل المستخدم إلى
     زر ``web_app`` داخل رسالة — المسار الموثوق الذي يفتح التطبيق مع بيانات
@@ -104,6 +104,12 @@ def send_library_prompt(bot, message):
     markup = build_library_markup()
     if markup is not None:
         bot.reply_to(message, LIBRARY_PROMPT_TEXT, reply_markup=markup)
+        return True
+    group_link = library_group_link()
+    if group_link:
+        fallback_markup = InlineKeyboardMarkup(row_width=1)
+        fallback_markup.add(InlineKeyboardButton(LIBRARY_BUTTON_TEXT, url=group_link))
+        bot.reply_to(message, LIBRARY_PROMPT_TEXT, reply_markup=fallback_markup)
         return True
     bot.reply_to(message, LIBRARY_PROMPT_FALLBACK)
     return False
@@ -183,8 +189,8 @@ def group_welcome_text(bot_username):
     """نص ترحيب الجروب الموحّد: يستخدمه /start وعامل استبدال رسالة الترحيب."""
     return (
         "🎬 <b>مكتبة الفيديوهات</b>\n\n"
-        f"🔍 البحث: اكتب <code>@{html_escape(bot_username) or 'اسم البوت'} كلمة البحث</code>\n"
-        "📱 المكتبة: أرسل <code>/library</code> هنا\n\n"
+        f"🔍 البحث: اكتب <b>@{html_escape(bot_username) or 'اسم البوت'}</b> ثم كلمة البحث\n"
+        "📱 المكتبة: أرسل /library هنا\n\n"
         "⬇️ استخدم الأزرار أدناه، أو ابدأ البوت في الخاص للمكتبة المصغّرة."
     )
 
@@ -320,12 +326,12 @@ def register(bot, channel_id, admin_ids):
         return markup
 
     def group_start_reply(message):
-        """بدء البوت من مجموعة أو قناة: شرح + أزرار Inline + أزرار Reply دائمة.
+        """بدء البوت من مجموعة أو قناة: شرح + أزرار Reply دائمة وزر للخاص.
 
-        لوحة الرد (main_menu) ترسل للجروب بدون زر web_app؛ كما تُرسَل أزرار Inline بنفس
-        وظائفها لمن لا يرى لوحة المفاتيح. كل إرسال مستقل حتى لا يوقف فشلُ الأول الثاني.
+        لوحة الرد (main_menu) ترسل للجروب بدون زر web_app، وكل إرسال مستقل حتى لا
+        يوقف فشلُ الأول الثاني.
 
-        بعد ساعة تُحذف رسائل القائمة والزر الخاص ورسالة الترحيب القديمة، ثم تُعاد
+        بعد ساعة تُحذف رسالة الزر الخاص ورسالة الترحيب القديمة، ثم تُعاد
         رسالة الترحيب بلوحة الرد: في الجروبات تختفي لوحة الرد بعد حذف رسائل البوت
         حتى لو بقيت رسالة الترحيب، فإعادة الإرسال بعد الحذف تُبقي الأزرار ظاهرة.
         الحذف التلقائي خيار أدمن (افتراضياً مفعّل) ويُقرأ من bot_settings.
@@ -345,9 +351,7 @@ def register(bot, channel_id, admin_ids):
         # رسالة الترحيب تحمل لوحة الرد؛ تُحذف وتُعاد بعد ساعة مع بقية الرسائل
         welcome_msg = safe_reply(message, welcome_text, parse_mode="HTML",
                                  reply_markup=main_menu(uname, chat_type=chat_type))
-        # رسائل القائمة الـInline والزر الخاص تُحذف بعد ساعة مع رسالة الترحيب القديمة
-        inline_msg = safe_reply(message, "🎛️ القائمة الرئيسية:",
-                   reply_markup=inline_main_menu())
+        # رسالة الزر الخاص تُحذف بعد ساعة مع رسالة الترحيب القديمة
         markup = private_start_markup(uname, group_username, message)
         private_btn_msg = None
         if markup is not None:
@@ -429,12 +433,17 @@ def register(bot, channel_id, admin_ids):
             "• 🍿 الحصول على اقتراح عشوائي\n"
             "• 🔍 البحث عن فيديوهات معينة\n\n"
             f"🔍 <b>بحث سريع في أي محادثة:</b>\n"
-            f"اكتب: <code>@{bot_username} كلمة البحث</code>\n\n"
+            f"<b>@{bot_username}</b> ثم اكتب كلمة البحث\n\n"
             + ("📱 المكتبة المصغّرة متاحة عبر /library\n\n" if library_webapp_url() else "")
             + "استمتع بوقتك! 😊"
         )
         
         safe_reply(message, welcome_text, reply_markup=main_menu(bot_info.username), parse_mode="HTML")
+        search_markup = InlineKeyboardMarkup()
+        search_markup.add(InlineKeyboardButton(
+            "🔍 ابحث الآن في أي محادثة", switch_inline_query=""))
+        bot.send_message(
+            message.chat.id, "💡 انقر لبدء البحث الفوري:", reply_markup=search_markup)
 
     @bot.message_handler(commands=["myid"])
     def get_my_id(message):

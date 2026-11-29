@@ -115,15 +115,15 @@ class StartTest(support.OfflineTestCase):
     def test_repeated_group_start_keeps_answering(self):
         bot = self.registered_bot(RecordingBot(chat_permissions=True))
         replies = self.press_start(bot, chat_username=GROUP_USERNAME, times=2)
-        self.assertEqual(len(replies), 6)
-        self.assertEqual(replies[0][0], replies[3][0])
+        self.assertEqual(len(replies), 4)
+        self.assertEqual(replies[0][0], replies[2][0])
 
     # --- الجروب ------------------------------------------------------------
 
-    def test_group_start_replies_with_guide_inline_menu_and_private_button(self):
+    def test_group_start_replies_with_guide_and_private_button(self):
         bot = self.registered_bot(RecordingBot(chat_permissions=True))
         replies = self.press_start(bot, chat_username=GROUP_USERNAME)
-        self.assertEqual(len(replies), 3)
+        self.assertEqual(len(replies), 2)
         text, kwargs = replies[0]
         # الرسالة الأولى تحتوي على أزرار Reply Keyboard للجروب (بدون web_app)
         self.assertIn("reply_markup", kwargs)
@@ -133,16 +133,10 @@ class StartTest(support.OfflineTestCase):
         for row in serialized_reply["keyboard"]:
             for button in row:
                 self.assertNotIn("web_app", button, "group reply keyboard must not have web_app buttons")
-        self.assertIn("/library", text)
-        # أزرار القائمة Inline تعمل داخل الجروب (للعملاء التي لا تدعم reply keyboard)
-        menu = replies[1][1]["reply_markup"]
-        self.assertIsInstance(menu, types.InlineKeyboardMarkup)
-        serialized = json.loads(menu.to_json())
-        self.assertEqual(len(serialized["inline_keyboard"]), 3)
-        for row in serialized["inline_keyboard"]:
-            for item in row:
-                self.assertNotIn("web_app", item)
-        button = buttons(replies[2][1]["reply_markup"])
+        self.assertIn(f"<b>@{BOT_USERNAME}</b> ثم كلمة البحث", text)
+        self.assertIn("📱 المكتبة: أرسل /library هنا", text)
+        self.assertNotIn("<code>", text)
+        button = buttons(replies[1][1]["reply_markup"])
         self.assertEqual(len(button), 1)
         self.assertIsInstance(button[0], types.InlineKeyboardButton)
         self.assertEqual(button[0].url,
@@ -152,7 +146,7 @@ class StartTest(support.OfflineTestCase):
     def test_group_start_button_is_plain_link_without_permission(self):
         bot = self.registered_bot(RecordingBot(chat_permissions=False))
         replies = self.press_start(bot, chat_username=GROUP_USERNAME)
-        self.assertEqual(buttons(replies[2][1]["reply_markup"])[0].url,
+        self.assertEqual(buttons(replies[1][1]["reply_markup"])[0].url,
                          f"https://t.me/{BOT_USERNAME}")
 
     def test_group_start_survives_database_failure(self):
@@ -163,7 +157,7 @@ class StartTest(support.OfflineTestCase):
 
         db_manager.add_bot_user = boom
         replies = self.press_start(bot, chat_username=GROUP_USERNAME)
-        self.assertEqual(len(replies), 3)
+        self.assertEqual(len(replies), 2)
 
     def test_group_start_never_checks_subscription(self):
         called = []
@@ -171,7 +165,7 @@ class StartTest(support.OfflineTestCase):
         bot = self.registered_bot(RecordingBot(chat_permissions=True))
         replies = self.press_start(bot, chat_username=GROUP_USERNAME)
         self.assertEqual(called, [])
-        self.assertEqual(len(replies), 3)
+        self.assertEqual(len(replies), 2)
         self.assertNotIn("قناة", " ".join(text for text, _kwargs in replies))
 
     def test_channel_start_sends_the_same_guide(self):
@@ -277,6 +271,6 @@ class StartTest(support.OfflineTestCase):
 
         self.assertEqual(bot.cleanup.anchors, [])
         self.assertNotIn("delete_message", [call[0] for call in bot.calls])
-        self.assertEqual(len(replies), 3)
+        self.assertEqual(len(replies), 2)
         self.assertIsInstance(replies[0][1]["reply_markup"],
                               types.ReplyKeyboardMarkup)

@@ -139,6 +139,21 @@ class GroupCleanupBotTest(support.OfflineTestCase):
             self.assertEqual(args[0], GROUP_CHAT_ID)
             self.assertEqual(args[1], 7)
 
+    def test_group_reply_to_is_recorded(self):
+        bot = self._bot(True)
+        fake = SimpleNamespace(message_id=8,
+                               chat=SimpleNamespace(type="group", id=GROUP_CHAT_ID))
+        fake_msg = SimpleNamespace(chat=SimpleNamespace(type="group", id=GROUP_CHAT_ID))
+        with mock.patch.object(telebot.TeleBot, "reply_to",
+                               return_value=fake), \
+             mock.patch.object(db_manager, "enqueue_group_message_deletion") as q:
+            result = bot.reply_to(fake_msg, "مرحباً")
+            self.assertIs(result, fake)
+            q.assert_called_once()
+            args, _kwargs = q.call_args
+            self.assertEqual(args[0], GROUP_CHAT_ID)
+            self.assertEqual(args[1], 8)
+
     def test_private_send_is_not_recorded(self):
         bot = self._bot(True)
         fake = SimpleNamespace(message_id=7,

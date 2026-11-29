@@ -48,7 +48,7 @@ BOT_USERNAME = 'video_library_bot'
 BOT_ID = 424242
 GROUP_LINK = f'https://t.me/{BOT_USERNAME}?startapp=library'
 BUTTON_TEXT = '📱 فتح مكتبة الفيديوهات'
-HINT_TEXT = 'مكتبة الفيديوهات متاحة في الخاص فقط'
+HINT_TEXT = 'اضغط الزر أدناه لفتح المكتبة وتصفح الفيديوهات'
 WELCOME_LINES = (
     '👋 <b>مرحباً! تم إضافتي للجروب</b>',
     '🔍 <b>للبحث السريع عن الفيديوهات:</b>',
@@ -470,7 +470,7 @@ class GroupLibraryCommandTest(LibraryLaunchBase):
             self.bot.me = bot_user(None)
             self.bot.handler_for('library')(group_update())
         text, kwargs = self.bot.of('reply_to')[0]
-        self.assertIn(HINT_TEXT, text)
+        self.assertEqual(text, user_handlers.GROUP_LIBRARY_HINT_NO_LINK)
         self.assertNotIn('https://t.me/', text)
         self.assertIsNone(kwargs.get('reply_markup'))
 

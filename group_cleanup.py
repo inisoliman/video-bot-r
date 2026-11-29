@@ -149,6 +149,9 @@ class GroupCleanupBot(telebot.TeleBot):
     def send_message(self, chat_id, text, *args, **kwargs):
         return self._record(super().send_message(chat_id, text, *args, **kwargs))
 
+    def reply_to(self, message, text, *args, **kwargs):
+        return self._record(super().reply_to(message, text, *args, **kwargs))
+
     def send_video(self, chat_id, video, *args, **kwargs):
         return self._record(super().send_video(chat_id, video, *args, **kwargs))
 

@@ -258,6 +258,18 @@ class GroupButtonPressTest(support.OfflineTestCase):
         self.assertIsInstance(button, types.InlineKeyboardButton)
         self.assertEqual(button.web_app.url, f"{APP_URL}/app")
 
+    def test_private_press_falls_back_to_direct_link(self):
+        with mock.patch.object(user_handlers, "build_library_markup", return_value=None), \
+                mock.patch.object(user_handlers, "library_group_link", return_value=GROUP_LINK):
+            replies = self.press("private", chat_id=support.MEMBER_ID)
+        self.assertEqual(len(replies), 1)
+        text, kwargs = replies[0]
+        self.assertEqual(text, user_handlers.LIBRARY_PROMPT_TEXT)
+        button = self.only_button(kwargs.get("reply_markup"))
+        self.assertEqual(button.text, user_handlers.LIBRARY_BUTTON_TEXT)
+        self.assertEqual(button.url, GROUP_LINK)
+        self.assertIsNone(button.web_app)
+
     def test_other_chat_types_get_no_reply(self):
         # لا لوحة مفاتيح ثابتة في القنوات/الأنواع الأخرى، ووصول النص هناك لا يُعالَج
         for chat_type in ("channel", "sender"):

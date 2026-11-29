@@ -406,13 +406,29 @@ class MyIdCommandTest(support.OfflineTestCase):
         with support.env():
             self.bot.handler_for("start")(
                 support.make_message("/start", user_id=support.MEMBER_ID))
-        name, text, kwargs = self.bot.last()
+        replies = [call for call in self.bot.calls if call[0] == "reply_to"]
+        self.assertEqual(len(replies), 1)
+        name, text, kwargs = replies[0]
         self.assertEqual(name, "reply_to")
         self.assertEqual(kwargs.get("parse_mode"), "HTML")
-        self.assertIn("<code>@bot&lt;&amp;&gt;&quot;x كلمة البحث</code>", text)
+        self.assertIn("<b>@bot&lt;&amp;&gt;&quot;x</b> ثم اكتب كلمة البحث", text)
+        self.assertNotIn("<code>@bot", text)
         self.assertNotIn("bot<&>", text)
         self.assertNotIn("*بحث سريع", text)
         self.assertNotIn("`", text)
+
+    def test_start_sends_separate_inline_search_button(self):
+        with support.env():
+            self.bot.handler_for("start")(
+                support.make_message("/start", user_id=support.MEMBER_ID))
+        sends = [call for call in self.bot.calls if call[0] == "send_message"]
+        self.assertEqual(len(sends), 1)
+        _name, text, kwargs = sends[0]
+        self.assertEqual(text, "💡 انقر لبدء البحث الفوري:")
+        search_buttons = raw_buttons(kwargs.get("reply_markup"))
+        self.assertEqual(len(search_buttons), 1)
+        self.assertEqual(search_buttons[0].text, "🔍 ابحث الآن في أي محادثة")
+        self.assertEqual(search_buttons[0].switch_inline_query, "")
 
 
 # ---------------------------------------------------------------------------
