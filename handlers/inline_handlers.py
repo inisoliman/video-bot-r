@@ -1,8 +1,6 @@
 # handlers/inline_handlers.py
 
-import telebot
 from telebot.types import (
-    InlineQueryResultCachedVideo,
     InlineQueryResultCachedDocument,
     InlineQueryResultArticle,
     InputTextMessageContent
@@ -13,6 +11,21 @@ import os
 import config
 import db_manager as db
 from utils import video_title
+
+
+class InlineQueryResultCachedDocumentWithThumb(InlineQueryResultCachedDocument):
+    """InlineQueryResultCachedDocument مع دعم thumbnail_file_id (Telegram Bot API يدعمها لكن pyTelegramBotAPI لا يمررها)."""
+
+    def __init__(self, *args, thumbnail_file_id=None, **kwargs):
+        self._thumb_file_id = thumbnail_file_id
+        super().__init__(*args, **kwargs)
+
+    def to_dict(self):
+        data = super().to_dict()
+        if self._thumb_file_id:
+            data['thumbnail_file_id'] = self._thumb_file_id
+        return data
+
 
 logger = logging.getLogger(__name__)
 INLINE_CACHE_TIME = getattr(config, "INLINE_CACHE_TIME", 300)
@@ -79,11 +92,10 @@ def register(bot):
                 else:
                     next_offset = str(offset_val + 25)
 
-                # المحاولة الأولى: عرض كل النتائج حسب نوعها المخزن
+                # دائماً document مع thumbnail إن وُجد
                 results = []
                 for video in videos:
-                    is_document = (video.get('content_type') == 'DOCUMENT')
-                    res = create_inline_result(video, use_document=is_document)
+                    res = create_inline_result(video)
                     if res:
                         results.append(res)
 
@@ -110,30 +122,6 @@ def register(bot):
                             next_offset=next_offset
                         )
                         logger.info(f"✅ Sent {len(results)} results (Next offset: '{next_offset}')")
-                    except telebot.apihelper.ApiTelegramException as api_err:
-                        error_desc = str(api_err)
-                        if "VIDEO_CONTENT_TYPE_INVALID" in error_desc:
-                            # ✨ Fallback: تحويل كل النتائج إلى مستندات وإعادة الإرسال
-                            logger.warning(f"⚠️ VIDEO_CONTENT_TYPE_INVALID - retrying all as documents...")
-                            doc_results = []
-                            for video in videos:
-                                res = create_inline_result(video, use_document=True)
-                                if res:
-                                    doc_results.append(res)
-                            if doc_results:
-                                try:
-                                    bot.answer_inline_query(
-                                        inline_query.id,
-                                        doc_results,
-                                        cache_time=INLINE_CACHE_TIME,
-                                        is_personal=False,
-                                        next_offset=next_offset
-                                    )
-                                    logger.info(f"✅ Fallback OK: Sent {len(doc_results)} document results")
-                                except Exception as e2:
-                                    logger.error(f"❌ Fallback also failed: {e2}")
-                        else:
-                            logger.error(f"❌ API error: {api_err}")
                     except Exception as e:
                         logger.error(f"❌ Unexpected send error: {e}")
             
@@ -157,6 +145,7 @@ def register(bot):
 def create_inline_result(video, use_document=False):
     """
     تحويل بيانات الفيديو إلى InlineQueryResult.
+    دائماً يرسل كـ Document لأن الملفات مُرفوعة أصلاً كوثائق في تيليجرام.
     """
     try:
         # التحقق من وجود file_id
@@ -169,6 +158,11 @@ def create_inline_result(video, use_document=False):
         if not file_id or len(file_id) < 10:
             return None
         
+        # المصغرة
+        thumbnail_file_id = video.get('thumbnail_file_id')
+        if thumbnail_file_id:
+            thumbnail_file_id = str(thumbnail_file_id).strip() or None
+
         # العنوان: display_title المعدّل من الأدمن ← caption ← file_name
         title = video_title(video, fallback='فيديو بدون عنوان')
         
@@ -205,26 +199,16 @@ def create_inline_result(video, use_document=False):
         if len(final_caption) > 1024:
             final_caption = final_caption[:1021] + '...'
 
-        if use_document:
-            # وضع الأمان (وثيقة)
-            return InlineQueryResultCachedDocument(
-                id=f"doc_{video['id']}", # ID مميز لتجنب الكاش
-                title=title,
-                document_file_id=file_id,
-                description=description,
-                caption=final_caption,
-                parse_mode='HTML'
-            )
-        else:
-            # الوضع الطبيعي (فيديو)
-            return InlineQueryResultCachedVideo(
-                id=str(video['id']),
-                title=title,
-                video_file_id=file_id,
-                description=description,
-                caption=final_caption,
-                parse_mode='HTML'
-            )
+        # دائماً document مع thumbnail_file_id إن وُجد
+        return InlineQueryResultCachedDocumentWithThumb(
+            id=str(video['id']),
+            title=title,
+            document_file_id=file_id,
+            description=description,
+            caption=final_caption,
+            parse_mode='HTML',
+            thumbnail_file_id=thumbnail_file_id,
+        )
         
     except Exception as e:
         logger.error(f"Error creating inline result for video {video.get('id')}: {e}", exc_info=True)
