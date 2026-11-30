@@ -282,11 +282,15 @@ covered by the offline suite:
 - Thumbnail and video deletion/move/category actions are never exercised against live
   Telegram/PostgreSQL in the offline suite; steps 9–17 above are the verification path.
 - «👥 رسائل الجروب» stores `group_menu_autodelete_enabled` in `bot_settings` (`true` by
-  default). The hourly cleanup only reads it when `/start` is handled, so turning the
-  switch off affects new group `/start` messages; an already scheduled timer for an older
-  message still runs. The cleanup deletes the group menu messages and then re-sends the
-  welcome message with the reply keyboard, because deleting bot messages hides a group's
-  reply keyboard even when its own message survives.
+  default). Turning the switch off also cancels pending cleanup rows, so older scheduled
+  messages are not deleted after a restart. Cleanup claims only ordinary bot-message rows
+  with a lease and ownership token; it never sends a periodic welcome. The latest
+  `/start` welcome is kept as one protected anchor per chat, while older anchors become
+  delete-only. Legacy anchors are normalized on every enabled cycle without sending
+  anything; a failed normalization is retried on the next cycle.
+  Unknown or unavailable settings use a strict database read and fail closed. The full
+  Arabic workflow and audit are in
+  [`docs/group-cleanup-workflow-ar.md`](docs/group-cleanup-workflow-ar.md).
 
 ## 🛠️ Development
 ```bash

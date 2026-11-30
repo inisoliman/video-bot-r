@@ -131,9 +131,12 @@ class BroadcastTestCase(support.OfflineTestCase):
             self._states.append((user_id, state, context)), True)[1]
         self._clearer = lambda user_id: (self._cleared.append(user_id), True)[1]
         self.original_broadcast_state = (broadcast_module.read_state_row,
+                                         broadcast_module.read_state_row_strict,
                                          broadcast_module.set_user_state,
                                          broadcast_module.clear_user_waiting_state)
         broadcast_module.read_state_row = self._reader
+        # حارس بدء البث يقرأ بالقارئ الصارم: البديل نفسه للحالتين
+        broadcast_module.read_state_row_strict = self._reader
         broadcast_module.set_user_state = self._writer
         broadcast_module.clear_user_waiting_state = self._clearer
         self.addCleanup(self._restore_broadcast_state)
@@ -154,7 +157,8 @@ class BroadcastTestCase(support.OfflineTestCase):
     def _restore_broadcast_state(self):
         """يُعاد الربط الأصلي صراحةً (لا أسماء مختلطة بعد اختبارات أخرى)."""
         import handlers.admin_broadcast as broadcast_module
-        (broadcast_module.read_state_row, broadcast_module.set_user_state,
+        (broadcast_module.read_state_row, broadcast_module.read_state_row_strict,
+         broadcast_module.set_user_state,
          broadcast_module.clear_user_waiting_state) = self.original_broadcast_state
         ab._active_jobs.clear()
         ab._JOBS.clear()
@@ -425,7 +429,8 @@ class AdminFlowsTest(BroadcastTestCase):
         flows = importlib.import_module('handlers.admin_flows')
         self.flows = flows
         self.original_flows_state = (flows.read_state_row, flows.set_user_state,
-                                     flows.clear_user_waiting_state)
+                                     flows.clear_user_waiting_state,
+                                     flows.read_state_row_strict)
         self.add_patches()
         self.calls = []
         self.channel_added = []
@@ -440,10 +445,12 @@ class AdminFlowsTest(BroadcastTestCase):
         test_admin_panel نفسه)، مع تتبع كل استدعاء (بلا قاعدة/تيليجرام)."""
         flows = self.flows
         original = self.original_flows_state
-        flows.read_state_row = original[0]
-        flows.set_user_state = original[1]
-        flows.clear_user_waiting_state = original[2]
+        # استعادة الربط الأصلي أولاً ثم البدائل: البدء يقرأ عبر الحارس الصارم أيضاً،
+        # والبديل نفسه للقارئين كي لا تصل القاعدة الحقيقية المحجوبة.
+        (flows.read_state_row, flows.set_user_state,
+         flows.clear_user_waiting_state, flows.read_state_row_strict) = original
         flows.read_state_row = self._reader
+        flows.read_state_row_strict = self._reader
         flows.set_user_state = self._writer
         flows.clear_user_waiting_state = self._clearer
         self.addCleanup(_restore_flow_state, flows, original)
@@ -622,7 +629,7 @@ class AdminFlowsTest(BroadcastTestCase):
 
 def _restore_flow_state(flows, values):
     (flows.read_state_row, flows.set_user_state,
-     flows.clear_user_waiting_state) = values
+     flows.clear_user_waiting_state, flows.read_state_row_strict) = values
 
 
 def _restore(module, name, value):

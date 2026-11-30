@@ -24,39 +24,66 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# قراءة المتغيرات من البيئة
+# قراءة المتغيرات من البيئة (تحقق/إنشاء البوت عند الطلب فقط، لا وقت الاستيراد)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_IDS = [int(id.strip()) for id in os.getenv("ADMIN_IDS", "").split(",") if id.strip()]
+bot = None
 
-if not BOT_TOKEN:
-    logger.error("❌ BOT_TOKEN not found in environment variables")
-    sys.exit(1)
 
-if not ADMIN_IDS:
-    logger.error("❌ ADMIN_IDS not found in environment variables")
-    sys.exit(1)
+def _admin_ids():
+    """معرّفات المشرفين الرقمية الصالحة من البيئة (بلا استثناء)."""
+    ids = []
+    for part in os.getenv("ADMIN_IDS", "").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return ids
 
-# إنشاء البوت
-bot = telebot.TeleBot(BOT_TOKEN)
 
-def extract_thumbnail_for_video(video):
+def _require_runtime():
+    """يتحقق من الإعدادات وينشئ البوت مرة واحدة؛ يعيد ``(bot, admin_id)`` أو ``(None, None)``."""
+    global bot
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        logger.error("❌ BOT_TOKEN not found in environment variables")
+        return None, None
+    admins = _admin_ids()
+    if not admins:
+        logger.error("❌ ADMIN_IDS not found in environment variables")
+        return None, None
+    if bot is None:
+        bot = telebot.TeleBot(token)
+    return bot, admins[0]
+
+
+def extract_thumbnail_for_video(video, telegram_bot=None, admin_id=None):
     """
     استخراج thumbnail لفيديو واحد.
     
     Args:
         video: dict مع بيانات الفيديو
+        telegram_bot/admin_id: حقن اختياري للاختبار (بلا إنشاء بوت)
     
     Returns:
         thumbnail_file_id أو None
     """
     try:
         # إرسال الفيديو للأدمن الأول
-        admin_id = ADMIN_IDS[0]
+        if telegram_bot is not None:
+            client = telegram_bot
+            admin_id = admin_id if admin_id is not None else (_admin_ids() or [None])[0]
+        else:
+            client, configured_admin_id = _require_runtime()
+            if client is None:
+                return None
+            admin_id = admin_id if admin_id is not None else configured_admin_id
+        if admin_id is None:
+            logger.error("❌ No admin id available")
+            return None
         
         logger.info(f"Extracting thumbnail for video {video['id']}: {video.get('caption', video.get('file_name'))}")
         
         # إرسال الفيديو
-        sent_message = bot.send_video(
+        sent_message = client.send_video(
             chat_id=admin_id,
             video=video['file_id'],
             caption=f"🔄 استخراج thumbnail للفيديو #{video['id']}"
@@ -69,9 +96,9 @@ def extract_thumbnail_for_video(video):
             
             # حذف الرسالة
             try:
-                bot.delete_message(admin_id, sent_message.message_id)
+                client.delete_message(admin_id, sent_message.message_id)
             except Exception as e:
-                logger.warning(f"Could not delete message: {e}")
+                logger.warning(f"Could not delete message: {type(e).__name__}")
             
             return thumbnail_id
         else:
@@ -79,16 +106,18 @@ def extract_thumbnail_for_video(video):
             return None
             
     except Exception as e:
-        logger.error(f"❌ Error extracting thumbnail for video {video['id']}: {e}")
+        logger.error(f"❌ Error extracting thumbnail for video {video['id']}: {type(e).__name__}")
         return None
 
-def update_thumbnails_batch(batch_size=10, delay=2):
+
+def update_thumbnails_batch(batch_size=10, delay=2, telegram_bot=None, admin_id=None):
     """
     تحديث thumbnails لدفعة من الفيديوهات.
     
     Args:
         batch_size: عدد الفيديوهات في كل دفعة
         delay: التأخير بين كل فيديو (بالثواني)
+        telegram_bot/admin_id: حقن اختياري للاختبار
     """
     logger.info("🚀 Starting thumbnail extraction...")
     
@@ -108,7 +137,8 @@ def update_thumbnails_batch(batch_size=10, delay=2):
         logger.info(f"Processing {i}/{len(videos)}...")
         
         # استخراج thumbnail
-        thumbnail_id = extract_thumbnail_for_video(video)
+        thumbnail_id = extract_thumbnail_for_video(
+            video, telegram_bot=telegram_bot, admin_id=admin_id)
         
         if thumbnail_id:
             # حفظ في قاعدة البيانات
@@ -135,6 +165,10 @@ def update_thumbnails_batch(batch_size=10, delay=2):
 def main():
     """الدالة الرئيسية"""
     try:
+        client, admin_id = _require_runtime()
+        if client is None:
+            sys.exit(1)
+
         logger.info("="*50)
         logger.info("Thumbnail Extraction Script")
         logger.info("="*50)
@@ -151,7 +185,8 @@ def main():
         for iteration in range(max_iterations):
             logger.info(f"\n🔄 Batch {iteration + 1}/{max_iterations}")
             
-            updated = update_thumbnails_batch(batch_size=20, delay=2)
+            updated = update_thumbnails_batch(
+                batch_size=20, delay=2, telegram_bot=client, admin_id=admin_id)
             total_updated += updated
             
             if updated == 0:
@@ -168,7 +203,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("\n⚠️ Script interrupted by user")
     except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
+        logger.error(f"❌ Fatal error: {type(e).__name__}", exc_info=True)
         sys.exit(1)
 
 if __name__ == "__main__":

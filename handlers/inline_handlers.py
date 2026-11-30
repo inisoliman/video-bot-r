@@ -1,215 +1,244 @@
 # handlers/inline_handlers.py
 
-from telebot.types import (
-    InlineQueryResultCachedDocument,
-    InlineQueryResultArticle,
-    InputTextMessageContent
-)
+import html
 import logging
-import os
+import math
+
+import requests
+from telebot.apihelper import ApiHTTPException, ApiTelegramException
+from telebot.types import (
+    InlineQueryResultArticle,
+    InlineQueryResultCachedDocument,
+    InlineQueryResultCachedVideo,
+    InputTextMessageContent,
+)
 
 import config
 import db_manager as db
 from utils import video_title
 
 
-class InlineQueryResultCachedDocumentWithThumb(InlineQueryResultCachedDocument):
-    """InlineQueryResultCachedDocument مع دعم thumbnail_file_id (Telegram Bot API يدعمها لكن pyTelegramBotAPI لا يمررها)."""
-
-    def __init__(self, *args, thumbnail_file_id=None, **kwargs):
-        self._thumb_file_id = thumbnail_file_id
-        super().__init__(*args, **kwargs)
-
-    def to_dict(self):
-        data = super().to_dict()
-        if self._thumb_file_id:
-            data['thumbnail_file_id'] = self._thumb_file_id
-        return data
-
-
 logger = logging.getLogger(__name__)
 INLINE_CACHE_TIME = getattr(config, "INLINE_CACHE_TIME", 300)
 INLINE_EMPTY_CACHE_TIME = min(INLINE_CACHE_TIME, 30)
+INLINE_PAGE_SIZE = 25
+MAX_INLINE_OFFSET = 1_000_000
+NETWORK_ERRORS = (
+    ApiHTTPException,
+    requests.ConnectionError,
+    requests.Timeout,
+    TimeoutError,
+    OSError,
+)
 
-def register(bot):
-    """تسجيل معالج inline query"""
-    
-    @bot.inline_handler(lambda query: True)
-    def handle_inline_query(inline_query):
-        """
-        معالج الـ inline query الرئيسي.
-        """
-        try:
-            query_text = inline_query.query.strip()
-            user_id = inline_query.from_user.id
-            offset = inline_query.offset
-            
-            # تحديد الصفحة (offset)
-            if not offset:
-                offset_val = 0
-            else:
-                try:
-                    offset_val = int(offset)
-                except ValueError:
-                    offset_val = 0
 
-            logger.info(f"📥 Inline query user={user_id} q='{query_text}' offset={offset_val}")
-            
-            # البحث في قاعدة البيانات مع الـ offset
-            try:
-                # نطلب 25 نتيجة
-                videos = db.search_videos_for_inline(query_text, offset=offset_val, limit=25)
-                logger.info(f"📊 DB returned {len(videos) if videos else 0} videos")
-            except Exception as db_err:
-                logger.error(f"❌ DB search error: {db_err}", exc_info=True)
-                videos = None
-            
-            if not videos:
-                # إذا لم تكن هناك نتائج في الصفحة الأولى، نرسل رسالة "لا يوجد"
-                if offset_val == 0:
-                    logger.info(f"⚠️ No videos found for '{query_text}'")
-                    results = [
-                        InlineQueryResultArticle(
-                            id='no_results',
-                            title='❌ لا توجد نتائج',
-                            description=f'لم يتم العثور على فيديوهات تطابق "{query_text}"',
-                            input_message_content=InputTextMessageContent(
-                                message_text='❌ لم يتم العثور على نتائج'
-                            )
-                        )
-                    ]
-                    bot.answer_inline_query(inline_query.id, results, cache_time=INLINE_EMPTY_CACHE_TIME)
-                else:
-                    # إذا كنا في صفحة تالية ولا توجد نتائج إضافية، نرسل قائمة فارغة (نهاية التمرير)
-                    bot.answer_inline_query(inline_query.id, [], cache_time=INLINE_EMPTY_CACHE_TIME, next_offset="")
-            else:
-                # استراتيجية العرض
-                logger.info(f"🔄 Processing results offset={offset_val}...")
-                
-                # حساب الـ offset القادم
-                if len(videos) < 25:
-                    next_offset = ""
-                else:
-                    next_offset = str(offset_val + 25)
+def _safe_offset(raw_offset):
+    try:
+        offset = int(raw_offset or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(offset, MAX_INLINE_OFFSET))
 
-                # دائماً document مع thumbnail إن وُجد
-                results = []
-                for video in videos:
-                    res = create_inline_result(video)
-                    if res:
-                        results.append(res)
 
-                if not results:
-                    logger.warning("⚠️ No valid results generated")
-                    results = [
-                        InlineQueryResultArticle(
-                            id='no_valid_results',
-                            title='⚠️ لا توجد نتائج',
-                            description='جرب كلمة بحث أخرى',
-                            input_message_content=InputTextMessageContent(
-                                message_text='⚠️ لا توجد نتائج'
-                            )
-                        )
-                    ]
-                    bot.answer_inline_query(inline_query.id, results, cache_time=INLINE_EMPTY_CACHE_TIME)
-                else:
-                    try:
-                        bot.answer_inline_query(
-                            inline_query.id,
-                            results,
-                            cache_time=INLINE_CACHE_TIME,
-                            is_personal=False,
-                            next_offset=next_offset
-                        )
-                        logger.info(f"✅ Sent {len(results)} results (Next offset: '{next_offset}')")
-                    except Exception as e:
-                        logger.error(f"❌ Unexpected send error: {e}")
-            
-        except Exception as e:
-            logger.error(f"Error in inline query handler: {e}", exc_info=True)
-            try:
-                error_result = [
-                    InlineQueryResultArticle(
-                        id='error',
-                        title='❌ حدث خطأ',
-                        description='حاول مرة أخرى',
-                        input_message_content=InputTextMessageContent(
-                            message_text='❌ حدث خطأ أثناء البحث'
-                        )
-                    )
-                ]
-                bot.answer_inline_query(inline_query.id, error_result, cache_time=0)
-            except Exception as e_inner:
-                logger.error(f"Failed to send error response: {e_inner}")
+def _number(value):
+    if value is None:
+        return 0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return number if math.isfinite(number) else 0
+
+
+def _plain_caption(video, title, description):
+    """يبني caption نصياً محافظاً على العنوان والإحصاءات دون قطع كيانات HTML."""
+    caption = str(video.get("caption") or title)
+    title_text = str(video_title(video, fallback="") or "")
+    if title_text and title_text not in caption:
+        caption = f"{title_text}\n\n{caption}"
+    base = caption[:1024]
+    with_description = f"{base}\n\n{description}"
+    return with_description if len(with_description) <= 1024 else base
+
+
+def _description(video):
+    rating = _number(video.get("avg_rating"))
+    views = _number(video.get("view_count"))
+    category = video.get("category_name") or "غير مصنف"
+    parts = []
+    if rating > 0:
+        parts.append(f"⭐ {rating:.1f}")
+    if views > 0:
+        parts.append(f"👁️ {int(views):,}")
+    parts.append(f"📂 {category}")
+    return " | ".join(parts)[:1024]
+
 
 def create_inline_result(video, use_document=False):
-    """
-    تحويل بيانات الفيديو إلى InlineQueryResult.
-    دائماً يرسل كـ Document لأن الملفات مُرفوعة أصلاً كوثائق في تيليجرام.
-    """
+    """يبني نتيجة inline حقيقية دون حقول مصغّرة غير مدعومة."""
     try:
-        # التحقق من وجود file_id
-        file_id = video.get('file_id')
-        if not file_id:
+        file_id = str(video.get("file_id") or "").strip()
+        if len(file_id) < 10:
             return None
-        
-        # التأكد أن file_id هو string وصالح
-        file_id = str(file_id).strip()
-        if not file_id or len(file_id) < 10:
-            return None
-        
-        # المصغرة
-        thumbnail_file_id = video.get('thumbnail_file_id')
-        if thumbnail_file_id:
-            thumbnail_file_id = str(thumbnail_file_id).strip() or None
-
-        # العنوان: display_title المعدّل من الأدمن ← caption ← file_name
-        title = video_title(video, fallback='فيديو بدون عنوان')
-        
-        # تنظيف العنوان
-        title = title.replace('\n', ' ').replace('\r', ' ').strip()
-        if len(title) > 60:
-            title = title[:57] + '...'
-        
-        # الوصف
-        rating = round(video.get('avg_rating', 0), 1)
-        views = video.get('view_count', 0)
-        category = video.get('category_name', 'غير مصنف')
-        
-        description_parts = []
-        if rating > 0: description_parts.append(f"⭐ {rating}")
-        if views > 0: description_parts.append(f"👁️ {views:,}")
-        if category: description_parts.append(f"📂 {category}")
-        
-        description = " | ".join(description_parts) if description_parts else "فيديو"
-        if len(description) > 60:
-            description = description[:57] + "..."
-        
-        # الكابشن الكامل (يُبنى من العنوان المعروض إن لم يوجد caption)
-        caption_text = video.get('caption')
-        title_text = video_title(video, fallback='')
-        full_caption = caption_text or title_text or title
-        if caption_text and title_text and title_text not in caption_text:
-            # العنوان المعدّل يظهر أولاً حتى يظهر التعديل في النتيجة
-            full_caption = f"{title_text}\n\n{caption_text}"
-        final_caption = full_caption
-        if description and description not in full_caption:
-             final_caption = f"{full_caption}\n\n{description}"
-        
-        if len(final_caption) > 1024:
-            final_caption = final_caption[:1021] + '...'
-
-        # دائماً document مع thumbnail_file_id إن وُجد
-        return InlineQueryResultCachedDocumentWithThumb(
-            id=str(video['id']),
-            title=title,
+        title = str(video_title(video, fallback="فيديو بدون عنوان"))
+        title = title.replace("\n", " ").replace("\r", " ").strip()[:60]
+        description = _description(video)
+        caption = html.escape(_plain_caption(video, title, description), quote=False)
+        content_type = str(video.get("content_type") or "").strip().lower()
+        result_id = str(video.get("id"))
+        if content_type == "video" and not use_document:
+            return InlineQueryResultCachedVideo(
+                id=result_id,
+                video_file_id=file_id,
+                title=title,
+                description=description,
+                caption=caption,
+                parse_mode="HTML",
+            )
+        return InlineQueryResultCachedDocument(
+            id=result_id,
             document_file_id=file_id,
+            title=title,
             description=description,
-            caption=final_caption,
-            parse_mode='HTML',
-            thumbnail_file_id=thumbnail_file_id,
+            caption=caption,
+            parse_mode="HTML",
         )
-        
-    except Exception as e:
-        logger.error(f"Error creating inline result for video {video.get('id')}: {e}", exc_info=True)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        logger.warning("Skipped invalid inline result")
         return None
+
+
+def _error_result(title="❌ حدث خطأ", description="حاول مرة أخرى"):
+    return InlineQueryResultArticle(
+        id="error",
+        title=title,
+        description=description,
+        input_message_content=InputTextMessageContent(message_text=title),
+    )
+
+
+def _no_results_result(query):
+    return InlineQueryResultArticle(
+        id="no_results",
+        title="❌ لا توجد نتائج",
+        description=f'لم يتم العثور على نتائج مطابقة لـ "{query}"',
+        input_message_content=InputTextMessageContent(
+            message_text="❌ لم يتم العثور على نتائج"
+        ),
+    )
+
+
+def _is_video_type_error(error):
+    return (
+        isinstance(error, ApiTelegramException)
+        and getattr(error, "error_code", None) == 400
+        and "VIDEO_CONTENT_TYPE_INVALID" in str(getattr(error, "description", ""))
+    )
+
+
+def _is_definite_rejection(error):
+    return isinstance(error, ApiTelegramException) and getattr(error, "error_code", None) == 400
+
+
+def _answer(bot, query_id, results, **kwargs):
+    """يجيب مرة واحدة؛ أخطاء الشبكة أو الحالة الغامضة لا تُعاد إجابةً."""
+    try:
+        bot.answer_inline_query(query_id, results, **kwargs)
+        return True
+    except NETWORK_ERRORS as error:
+        logger.warning("Inline answer failed: %s", type(error).__name__)
+    except ApiTelegramException as error:
+        logger.warning("Inline answer rejected: %s", type(error).__name__)
+    return False
+
+
+def _send_error_article(bot, query_id, title="❌ تعذّر عرض النتائج"):
+    """يرسل خطأً صريحاً مرة واحدة دون محاولة وسائط أو إعادة استدعاء."""
+    return _answer(
+        bot,
+        query_id,
+        [_error_result(title, "حاول مرة أخرى")],
+        cache_time=0,
+    )
+
+
+def register(bot):
+    """يسجّل معالج استعلام Inline."""
+
+    @bot.inline_handler(lambda query: True)
+    def handle_inline_query(inline_query):
+        query_text = inline_query.query.strip()
+        offset = _safe_offset(inline_query.offset)
+        try:
+            videos = db.search_videos_for_inline(
+                query_text, offset=offset, limit=INLINE_PAGE_SIZE
+            )
+        except Exception as error:
+            logger.warning("Inline database search failed: %s", type(error).__name__)
+            videos = None
+
+        if videos is None:
+            _send_error_article(bot, inline_query.id, "❌ تعذّر البحث حالياً")
+            return
+        if not videos:
+            if offset == 0:
+                _answer(
+                    bot,
+                    inline_query.id,
+                    [_no_results_result(query_text)],
+                    cache_time=INLINE_EMPTY_CACHE_TIME,
+                )
+            else:
+                _answer(
+                    bot,
+                    inline_query.id,
+                    [],
+                    cache_time=INLINE_EMPTY_CACHE_TIME,
+                    next_offset="",
+                )
+            return
+
+        results = [result for video in videos if (result := create_inline_result(video))]
+        if not results:
+            _send_error_article(bot, inline_query.id, "❌ لا توجد نتائج صالحة")
+            return
+        next_offset = str(offset + INLINE_PAGE_SIZE) if len(videos) == INLINE_PAGE_SIZE else ""
+        try:
+            bot.answer_inline_query(
+                inline_query.id,
+                results,
+                cache_time=INLINE_CACHE_TIME,
+                is_personal=False,
+                next_offset=next_offset,
+            )
+        except ApiTelegramException as error:
+            if _is_video_type_error(error):
+                fallback = [
+                    result for video in videos
+                    if (result := create_inline_result(video, use_document=True))
+                ]
+                try:
+                    bot.answer_inline_query(
+                        inline_query.id,
+                        fallback,
+                        cache_time=INLINE_CACHE_TIME,
+                        is_personal=False,
+                        next_offset=next_offset,
+                    )
+                except ApiTelegramException as fallback_error:
+                    if _is_definite_rejection(fallback_error):
+                        _send_error_article(bot, inline_query.id)
+                    else:
+                        logger.warning(
+                            "Inline fallback failed: %s", type(fallback_error).__name__
+                        )
+                except NETWORK_ERRORS as fallback_error:
+                    logger.warning(
+                        "Inline fallback failed: %s", type(fallback_error).__name__
+                    )
+            elif _is_definite_rejection(error):
+                _send_error_article(bot, inline_query.id)
+            else:
+                logger.warning("Inline answer failed: %s", type(error).__name__)
+        except NETWORK_ERRORS as error:
+            logger.warning("Inline answer failed: %s", type(error).__name__)

@@ -39,8 +39,16 @@ class AdminAlertCase(support.OfflineTestCase):
 
     # helpers -------------------------------------------------------------
     def set_state(self, state):
+        # db_manager.get_user_state دالة حقيقية موجودة أصلاً: تُستعاد قيمتها الأصلية
+        # (وإن غابت نادرةً تُحذف) بدل حذفها دائماً، وإلا بقيت الوحدة بلا
+        # get_user_state بعد هذا الاختبار وفشلت اختبارات لاحقة في getattr.
+        had = 'get_user_state' in db_manager.__dict__
+        original = db_manager.__dict__.get('get_user_state')
         db_manager.get_user_state = lambda uid: state
-        self.addCleanup(lambda: delattr(db_manager, 'get_user_state'))
+        if had:
+            self.addCleanup(setattr, db_manager, 'get_user_state', original)
+        else:
+            self.addCleanup(lambda: delattr(db_manager, 'get_user_state'))
 
     def admin_sends(self):
         return [call for call in self.bot.calls_of("send_message")

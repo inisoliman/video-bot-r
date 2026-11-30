@@ -6,7 +6,6 @@
 import os
 import sys
 import logging
-from telebot import TeleBot
 
 # إضافة المسار الحالي للـ path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -16,12 +15,8 @@ import db_manager as db
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-if not BOT_TOKEN:
-    logger.error("BOT_TOKEN not set")
-    sys.exit(1)
-
-bot = TeleBot(BOT_TOKEN)
+# ملاحظة: لا حاجة لعميل Telegram هنا؛ السكربت يفحص/ينظّف file_id في قاعدة البيانات
+# فقط (لا يوجد أي نداء Telegram)، لذا لا يُنشأ TeleBot ولا يُشترط BOT_TOKEN.
 
 def check_file_ids():
     """فحص جميع file_id في قاعدة البيانات"""

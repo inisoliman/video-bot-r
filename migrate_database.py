@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # ملف: migrate_database.py
-# الوصف: سكربت لترحيل البيانات من الجداول القديمة وحذفها
+# الوصف: سكربت (يدوي) لنسخ البيانات من الجداول القديمة إلى الجداول الجديدة.
+#
+#        ⚠️ لم يعد هذا السكربت يحذف الجداول القديمة ولا الـ sequences إطلاقاً:
+#        النسخ فقط، مع إبقاء كل جدول مصدر كما هو. أي حذف لاحق قرار يدوي بعد
+#        مراجعة النسخة الاحتياطية والتأكد من البيانات (ON CONFLICT DO NOTHING
+#        قد يتجاوز صفوفاً متعارضة، وتساوي عدد الصفوف لا يثبت تكافؤ المحتوى).
+#
 # الاستخدام: python migrate_database.py
 # ==============================================================================
 
-import psycopg2
-from psycopg2.extras import DictCursor
+import logging
 import os
 from urllib.parse import urlparse
-import logging
+
+import psycopg2
+from psycopg2.extras import DictCursor
 
 # إعداد التسجيل
 logging.basicConfig(
@@ -18,21 +25,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# قراءة اتصال قاعدة البيانات
+# قراءة اتصال قاعدة البيانات (بدون تحقق/خروج وقت الاستيراد)
 DATABASE_URL = os.environ.get('DATABASE_URL')
-if not DATABASE_URL:
-    print("❌ خطأ: يجب تعيين DATABASE_URL")
-    print("   مثال: set DATABASE_URL=postgresql://user:password@host:port/database")
-    exit(1)
-
-result = urlparse(DATABASE_URL)
-DB_CONFIG = {
-    'user': result.username,
-    'password': result.password,
-    'host': result.hostname,
-    'port': result.port,
-    'dbname': result.path[1:]
-}
+DB_CONFIG = None
 
 # خريطة الجداول القديمة -> الجديدة
 TABLE_MAPPINGS = {
@@ -116,10 +111,50 @@ TABLE_MAPPINGS = {
     }
 }
 
+# أسماء الـ sequences القديمة — تُذكر في خطة التنظيف اليدوية فقط، ولا تُحذف هنا.
+LEGACY_SEQUENCE_NAMES = (
+    'videoarchive_id_seq',
+    'userfavorites_id_seq',
+    'userhistory_id_seq',
+    'videoratings_id_seq',
+    'requiredchannels_id_seq'
+)
+
+
+def _quote_identifier(name):
+    """تهريب هوية جدول/عمود كـ PostgreSQL identifier (كعلامات الاقتباس المزدوجة)."""
+    text = str(name)
+    if not text:
+        raise ValueError("empty identifier")
+    if "\x00" in text:
+        raise ValueError("NUL in identifier")
+    return '"' + text.replace('"', '""') + '"'
+
+
+def _db_config():
+    """بناء إعدادات الاتصال عند الطلب؛ غياب DATABASE_URL يفشل هنا لا وقت الاستيراد."""
+    global DB_CONFIG
+    if DB_CONFIG is None:
+        database_url = os.environ.get('DATABASE_URL')
+        if not database_url:
+            raise SystemExit(
+                "❌ خطأ: يجب تعيين DATABASE_URL\n"
+                "   مثال: set DATABASE_URL=postgresql://user:password@host:port/database"
+            )
+        result = urlparse(database_url)
+        DB_CONFIG = {
+            'user': result.username,
+            'password': result.password,
+            'host': result.hostname,
+            'port': result.port,
+            'dbname': result.path[1:]
+        }
+    return DB_CONFIG
+
 
 def get_connection():
     """إنشاء اتصال بقاعدة البيانات"""
-    return psycopg2.connect(**DB_CONFIG)
+    return psycopg2.connect(**_db_config())
 
 
 def table_exists(cursor, table_name):
@@ -134,8 +169,8 @@ def table_exists(cursor, table_name):
 
 
 def get_table_count(cursor, table_name):
-    """جلب عدد السجلات في جدول"""
-    cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
+    """جلب عدد السجلات في جدول (اسم مهرب)"""
+    cursor.execute("SELECT COUNT(*) FROM " + _quote_identifier(table_name))
     return cursor.fetchone()[0]
 
 
@@ -144,18 +179,18 @@ def analyze_tables(cursor):
     print("\n" + "=" * 60)
     print("📊 تحليل الجداول")
     print("=" * 60)
-    
+
     results = {}
-    
+
     for old_table, mapping in TABLE_MAPPINGS.items():
         new_table = mapping['new_table']
-        
+
         old_exists = table_exists(cursor, old_table)
         new_exists = table_exists(cursor, new_table)
-        
+
         old_count = get_table_count(cursor, old_table) if old_exists else 0
         new_count = get_table_count(cursor, new_table) if new_exists else 0
-        
+
         results[old_table] = {
             'old_exists': old_exists,
             'new_exists': new_exists,
@@ -163,205 +198,242 @@ def analyze_tables(cursor):
             'new_count': new_count,
             'new_table': new_table
         }
-        
+
         status = "✅" if not old_exists else ("⚠️" if old_count > 0 else "🔵")
         print(f"\n{status} {old_table} -> {new_table}")
         print(f"   القديم: {'موجود' if old_exists else 'غير موجود'} ({old_count} سجل)")
         print(f"   الجديد: {'موجود' if new_exists else 'غير موجود'} ({new_count} سجل)")
-        
+
         if old_exists and old_count > 0 and new_count >= old_count:
-            print(f"   ℹ️  البيانات موجودة بالفعل في الجدول الجديد")
-    
+            print("   ℹ️  البيانات موجودة بالفعل في الجدول الجديد")
+
     return results
 
 
 def migrate_table(cursor, old_table, mapping):
-    """ترحيل البيانات من جدول قديم لجديد"""
+    """نسخ بيانات جدول قديم إلى الجديد. يعيد نتيجة معلنة (لا يُخفي الفشل).
+
+    النتيجة dict: ``status`` (copied|skipped|failed)، ``copied``، ``source_count``،
+    ``needs_review`` (تعارض/نقص محتمل)، و``reason`` عند التخطي/الفشل.
+    """
     new_table = mapping['new_table']
     column_mappings = mapping['column_mappings']
-    
+
+    result = {
+        'old_table': old_table,
+        'new_table': new_table,
+        'status': 'skipped',
+        'copied': 0,
+        'source_count': 0,
+        'needs_review': False,
+        'reason': None,
+    }
+
     # جلب أعمدة الجدول القديم الموجودة فعلياً
     cursor.execute("""
-        SELECT column_name FROM information_schema.columns 
-        WHERE table_name = %s
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = %s
     """, (old_table,))
     existing_old_columns = [row[0] for row in cursor.fetchall()]
-    
-    # جلب أعمدة الجدول الجديد الموجودة فعلياً  
+
+    # جلب أعمدة الجدول الجديد الموجودة فعلياً
     cursor.execute("""
-        SELECT column_name FROM information_schema.columns 
-        WHERE table_name = %s
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = %s
     """, (new_table,))
     existing_new_columns = [row[0] for row in cursor.fetchall()]
-    
+
     # بناء قائمة الأعمدة للنقل
     old_cols = []
     new_cols = []
-    
+
     for old_col, new_col in column_mappings.items():
         if old_col in existing_old_columns and new_col in existing_new_columns:
             old_cols.append(old_col)
             new_cols.append(new_col)
-    
+
+    result['source_count'] = get_table_count(cursor, old_table)
+
     if not old_cols:
-        logger.warning(f"  لا توجد أعمدة متطابقة للنقل من {old_table}")
-        return 0
-    
-    # تحديد عمود المفتاح الأساسي للتعارض
-    pk_column = 'user_id' if 'user_id' in new_cols else ('setting_key' if 'setting_key' in new_cols else 'id')
-    
-    # بناء جملة INSERT
-    old_cols_str = ", ".join(old_cols)
-    new_cols_str = ", ".join(new_cols)
-    
-    # استخدام ON CONFLICT DO NOTHING لتجنب التكرار
-    if pk_column in new_cols:
-        migrate_query = f"""
-            INSERT INTO {new_table} ({new_cols_str})
-            SELECT {old_cols_str} FROM {old_table}
-            ON CONFLICT DO NOTHING
-        """
-    else:
-        migrate_query = f"""
-            INSERT INTO {new_table} ({new_cols_str})
-            SELECT {old_cols_str} FROM {old_table}
-            ON CONFLICT DO NOTHING
-        """
-    
+        result['status'] = 'skipped'
+        result['reason'] = 'no_mapped_columns'
+        logger.warning(f"  ⚠️ لا توجد أعمدة متطابقة للنقل من {old_table}: أُبقيت الأصول بلا نسخ")
+        return result
+
+    old_cols_str = ", ".join(_quote_identifier(col) for col in old_cols)
+    new_cols_str = ", ".join(_quote_identifier(col) for col in new_cols)
+    migrate_query = (
+        f"INSERT INTO {_quote_identifier(new_table)} ({new_cols_str}) "
+        f"SELECT {old_cols_str} FROM {_quote_identifier(old_table)} "
+        "ON CONFLICT DO NOTHING"
+    )
+
     try:
         cursor.execute(migrate_query)
-        migrated = cursor.rowcount
-        logger.info(f"  ✅ تم ترحيل {migrated} سجل من {old_table} إلى {new_table}")
-        return migrated
+        copied = cursor.rowcount
     except Exception as e:
-        logger.error(f"  ❌ خطأ في ترحيل {old_table}: {e}")
-        return 0
+        result['status'] = 'failed'
+        result['reason'] = type(e).__name__
+        logger.error(f"  ❌ خطأ في ترحيل {old_table}: {type(e).__name__}")
+        return result
+
+    result['status'] = 'copied'
+    result['copied'] = copied
+    result['needs_review'] = copied != result['source_count']
+    logger.info(f"  ✅ نُسخ {copied} سجل من {old_table} إلى {new_table} (المصدر: {result['source_count']})")
+    if result['needs_review']:
+        logger.warning(
+            f"  ⚠️ {old_table}: عدد المنسوخ ({copied}) لا يساوي عدد المصدر "
+            f"({result['source_count']}) — تعارضات محتملة تستوجب مراجعة يدوية"
+        )
+    return result
 
 
-def drop_old_tables(cursor, tables_to_drop):
-    """حذف الجداول القديمة"""
-    print("\n" + "=" * 60)
-    print("🗑️ حذف الجداول القديمة")
-    print("=" * 60)
-    
-    for table in tables_to_drop:
-        try:
-            # حذف الـ foreign key constraints أولاً
-            cursor.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
-            logger.info(f"  ✅ تم حذف {table}")
-        except Exception as e:
-            logger.error(f"  ❌ خطأ في حذف {table}: {e}")
+def manual_cleanup_plan(old_tables):
+    """عبارات حذف مقترحة للمراجعة اليدوية فقط — لا تُنفَّذ من هذا السكربت أبداً."""
+    statements = []
+    for table in old_tables:
+        statements.append(f"DROP TABLE IF EXISTS {_quote_identifier(table)};")
+    for sequence in LEGACY_SEQUENCE_NAMES:
+        statements.append(f"DROP SEQUENCE IF EXISTS {_quote_identifier(sequence)};")
+    return statements
 
 
-def cleanup_sequences(cursor):
-    """تنظيف الـ sequences المعزولة"""
-    print("\n" + "=" * 60)
-    print("🧹 تنظيف الـ Sequences")
-    print("=" * 60)
-    
-    # البحث عن sequences مرتبطة بالجداول القديمة
-    old_sequences = [
-        'videoarchive_id_seq',
-        'userfavorites_id_seq', 
-        'userhistory_id_seq',
-        'videoratings_id_seq',
-        'requiredchannels_id_seq'
-    ]
-    
-    for seq in old_sequences:
-        try:
-            cursor.execute(f"DROP SEQUENCE IF EXISTS {seq} CASCADE")
-            logger.info(f"  ✅ تم حذف {seq}")
-        except Exception as e:
-            logger.warning(f"  ⚠️ لم يتم العثور على {seq}")
+def _print_manual_cleanup(old_tables, out=print):
+    out("\n" + "=" * 60)
+    out("🧹 تنظيف يدوي مطلوب (لم يُنفَّذ شيء تلقائياً)")
+    out("=" * 60)
+    out("تم إبقاء كل الجداول والـ sequences القديمة كما هي. هذه العبارات للمراجعة فقط:")
+    for statement in manual_cleanup_plan(old_tables):
+        out(f"   {statement}")
+    out("⚠️ نفّذها يدوياً فقط بعد: (1) نسخة احتياطية جديدة وقابلة للاستعادة،")
+    out("   (2) مراجعة المحتوى والتكافؤ بعينك — تساوي عدد الصفوف لا يثبت التكافؤ.")
+    out("   (3) التأكد من عدم وجود كتابة جديدة إلى الجداول القديمة.")
 
 
-def main():
-    """الدالة الرئيسية"""
-    print("\n" + "=" * 60)
-    print("🔄 بدء عملية ترحيل قاعدة البيانات")
-    print("=" * 60)
-    print(f"📍 الاتصال بـ: {DB_CONFIG['host']}/{DB_CONFIG['dbname']}")
-    
+def _print_results(results, out=print):
+    out("\n" + "=" * 60)
+    out("📊 نتائج النسخ")
+    out("=" * 60)
+    for result in results:
+        if result['status'] == 'copied':
+            out(f"   ✅ {result['old_table']} -> {result['new_table']}: "
+                f"نُسخ {result['copied']} من {result['source_count']}")
+        elif result['status'] == 'failed':
+            out(f"   ❌ {result['old_table']}: فشل ({result['reason']})")
+        else:
+            out(f"   ⚠️ {result['old_table']}: لم يُنسخ ({result['reason']})")
+    out("⚠️ لم يتم التحقق من تكافؤ البيانات: ON CONFLICT DO NOTHING قد يتجاوز")
+    out("   صفوفاً متعارضة، وعدد الصفوف وحده لا يثبت حفظ كل البيانات.")
+
+
+def main(connection=None, ask=None, out=print):
+    """الدالة الرئيسية.
+
+    ``connection``/``ask``/``out`` قابلة للحقن للاختبارات؛ الاستخدام CLI كما هو.
+    لا يُحذف أي جدول أو sequence هنا إطلاقاً.
+    """
+    ask = ask or input
+
+    out("\n" + "=" * 60)
+    out("🔄 بدء عملية نسخ بيانات الجداول القديمة")
+    out("=" * 60)
+    out("ℹ️ النسخ فقط: لن يُحذف أي جدول أو sequence.")
+
+    conn = connection or get_connection()
+    cursor = None
     try:
-        conn = get_connection()
         cursor = conn.cursor(cursor_factory=DictCursor)
-        
+        db_config = _db_config()
+        out(f"📍 الاتصال بـ: {db_config['host']}/{db_config['dbname']}")
+
         # 1. تحليل الجداول
         analysis = analyze_tables(cursor)
-        
-        # 2. سؤال المستخدم قبل المتابعة
+
+        # 2. خطة النسخ (كل جدول قديم يبقى في مكانه)
         tables_to_migrate = []
-        tables_to_drop = []
-        
+        old_tables = []
+
         for old_table, info in analysis.items():
             if info['old_exists']:
+                old_tables.append(old_table)
                 if info['old_count'] > 0:
                     tables_to_migrate.append(old_table)
-                tables_to_drop.append(old_table)
-        
-        if not tables_to_drop:
-            print("\n✅ لا توجد جداول قديمة للحذف. قاعدة البيانات نظيفة!")
-            return
-        
-        print("\n" + "=" * 60)
-        print("⚠️ الجداول التالية سيتم التعامل معها:")
-        print("=" * 60)
-        
+
+        if not old_tables:
+            out("\n✅ لا توجد جداول قديمة. قاعدة البيانات نظيفة!")
+            return 0
+
+        out("\n" + "=" * 60)
+        out("⚠️ الجداول التالية سيتم التعامل معها:")
+        out("=" * 60)
         if tables_to_migrate:
-            print(f"\n📦 سيتم ترحيل البيانات من: {', '.join(tables_to_migrate)}")
-        print(f"🗑️ سيتم حذف: {', '.join(tables_to_drop)}")
-        
-        confirm = input("\n❓ هل تريد المتابعة؟ (نعم/yes/y للمتابعة): ").strip().lower()
-        
+            out(f"\n📦 سيتم نسخ البيانات من: {', '.join(tables_to_migrate)}")
+        out(f"📌 سيبقى كل جدول قديم دون حذف: {', '.join(old_tables)}")
+
+        confirm = ask("\n❓ هل تريد متابعة النسخ فقط (بلا حذف)؟ (نعم/yes/y للمتابعة): ").strip().lower()
+
         if confirm not in ['نعم', 'yes', 'y']:
-            print("❌ تم الإلغاء")
-            return
-        
-        # 3. ترحيل البيانات
+            out("❌ تم الإلغاء — لم يتغيّر شيء.")
+            return 0
+
+        # 3. نسخ البيانات في معاملة واحدة
+        results = []
         if tables_to_migrate:
-            print("\n" + "=" * 60)
-            print("📦 ترحيل البيانات")
-            print("=" * 60)
-            
+            out("\n" + "=" * 60)
+            out("📦 نسخ البيانات")
+            out("=" * 60)
             for old_table in tables_to_migrate:
-                migrate_table(cursor, old_table, TABLE_MAPPINGS[old_table])
-            
+                results.append(migrate_table(cursor, old_table, TABLE_MAPPINGS[old_table]))
+
+        failures = [r for r in results if r['status'] != 'copied']
+        if failures:
+            # فشل/ترحيل غير مؤكد: تراجع عن كل النسخ، والأصول باقية بالكامل
+            conn.rollback()
+            _print_results(results, out)
+            out("\n❌ فشل النسخ: تم التراجع عن كل البيانات المنسوخة.")
+            out("✅ لم يُحذف أي جدول أو sequence، وبيانات المصدر كما هي.")
+            return 1
+
+        if results:
             conn.commit()
-        
-        # 4. حذف الجداول القديمة
-        drop_old_tables(cursor, tables_to_drop)
-        conn.commit()
-        
-        # 5. تنظيف الـ sequences
-        cleanup_sequences(cursor)
-        conn.commit()
-        
-        # 6. التحقق النهائي
-        print("\n" + "=" * 60)
-        print("✅ اكتملت عملية الترحيل!")
-        print("=" * 60)
-        
-        # عرض الإحصائيات النهائية
-        cursor.execute("SELECT COUNT(*) FROM video_archive")
-        videos = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM bot_users")
-        users = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM categories")
-        categories = cursor.fetchone()[0]
-        
-        print(f"\n📊 الإحصائيات النهائية:")
-        print(f"   🎬 الفيديوهات: {videos}")
-        print(f"   👥 المستخدمون: {users}")
-        print(f"   📂 التصنيفات: {categories}")
-        
-        cursor.close()
-        conn.close()
-        
+        _print_results(results, out)
+
+        # 4. خطة التنظيف اليدوية (بلا تنفيذ)
+        _print_manual_cleanup(old_tables, out)
+
+        # 5. إحصائيات نهائية (أفضل جهد؛ لا تُغيّر النتيجة)
+        try:
+            cursor.execute("SELECT COUNT(*) FROM " + _quote_identifier("video_archive"))
+            videos = cursor.fetchone()[0]
+            cursor.execute("SELECT COUNT(*) FROM " + _quote_identifier("bot_users"))
+            users = cursor.fetchone()[0]
+            cursor.execute("SELECT COUNT(*) FROM " + _quote_identifier("categories"))
+            categories = cursor.fetchone()[0]
+            out("\n📊 الإحصائيات الحالية:")
+            out(f"   🎬 الفيديوهات: {videos}")
+            out(f"   👥 المستخدمون: {users}")
+            out(f"   📂 التصنيفات: {categories}")
+        except Exception as e:
+            out(f"ℹ️ تعذّر قراءة الإحصائيات: {type(e).__name__}")
+
+        out("\n" + "=" * 60)
+        out("✅ اكتمل النسخ (بلا حذف). يلزم تنظيف يدوي مُراجَع.")
+        out("=" * 60)
+        return 0
+
     except Exception as e:
-        logger.error(f"❌ خطأ عام: {e}")
-        raise
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001 - لا نُخفي BaseException
+            pass
+        logger.error(f"❌ خطأ عام: {type(e).__name__}")
+        return 1
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -27,7 +27,9 @@ from db_manager import (
     fetch_admin_required_channels, delete_category_with_contents_atomic,
     move_category_contents_atomic,
 )
-from state_manager import clear_user_waiting_state, read_state_row, set_user_state
+from state_manager import (
+    clear_user_waiting_state, read_state_row, read_state_row_strict, set_user_state,
+)
 from .button_styles import STYLE_DANGER, STYLE_PRIMARY, STYLE_SUCCESS, inline_button
 
 logger = logging.getLogger(__name__)
@@ -136,14 +138,92 @@ def _prompt_markup(cancel_callback):
     return markup
 
 
+# تسميات عربية للحالات المخزّنة (رسالة الرفض لا تسرّب معرّفات داخلية)
+_STATE_LABELS = {
+    ST_CATEGORY: 'إضافة تصنيف',
+    ST_CHANNEL_ID: 'إضافة قناة اشتراك',
+    ST_CHANNEL_NAME: 'إضافة قناة اشتراك',
+    ST_CHANNEL_REMOVE: 'حذف قناة اشتراك',
+    ST_MOVE_IDS: 'نقل فيديوهات',
+    ST_MOVE_TARGET: 'نقل فيديوهات',
+    ST_DELETE_IDS: 'حذف فيديوهات',
+    ST_DELETE_CONFIRM: 'حذف فيديوهات',
+    ST_MINIAPP_LIMIT: 'تحديد حد فتح المكتبة',
+    ST_MINIAPP_IP: 'تحديد عنوان IP للمكتبة',
+    'waiting_broadcast_message': 'بث رسالة',
+    'waiting_default_thumb': 'تعيين الصورة المصغّرة الافتراضية',
+    'waiting_video_id_for_thumb': 'تحديث صورة فيديو',
+    'waiting_new_thumb_for_video': 'تحديث صورة فيديو',
+    'waiting_title_video_id': 'تعديل عنوان فيلم',
+    'title_rename_search': 'تعديل اسم الفيديو',
+    'title_rename_new': 'تعديل اسم الفيديو',
+    'editing_display_title': 'تعديل عنوان فيلم',
+    'replying_comment': 'الرد على محادثة',
+    'waiting_comment': 'كتابة رسالة في محادثة',
+}
+PENDING_FLOW_REFUSAL = ("⚠️ لديك عملية أخرى قائمة ({label}).\n"
+                        "أنهِها أو ألغِها بـ /cancel أولاً، ثم ابدأ هذه العملية.")
+
+
+def flow_label(state):
+    """وصف عربي مختصر لحالة معلّقة (عام إن لم تُعرَف)."""
+    return _STATE_LABELS.get(state) or 'عملية قائمة'
+
+
+def pending_flow_refusal_text(state):
+    return PENDING_FLOW_REFUSAL.format(label=flow_label(state))
+
+
+def flow_conflict(user_id, new_state):
+    """(conflict_state, known): هل توجد عملية معلّقة أخرى تمنع بدء التدفق؟
+
+    - لا حالة أو نفس الحالة = لا تعارض (إعادة تشغيل نفس التدفق سلوك قائم).
+    - فشل القراءة/صف غير صالح => known=False ليفشل المستدعي مغلقاً (fail-closed).
+    """
+    try:
+        # قراءة صارمة: None تعني «لا حالة» فقط، وفشل القاعدة يُرفع بدل أن يُقبل
+        # كإدخال بلا عملية معلّقة (القارئ المتساهل كان يبتلع الخطأ فيبدأ التدفق).
+        pending = read_state_row_strict(user_id)
+    except Exception as exc:
+        logger.warning("Could not read pending flow state for %s: %s",
+                       user_id, type(exc).__name__)
+        return None, False
+    if not pending:
+        return None, True
+    if not isinstance(pending, dict):
+        return None, False
+    state = pending.get('state')
+    if not state or state == new_state:
+        return None, True
+    return state, True
+
+
+def refuse_pending_flow(bot, user_id, new_state):
+    """True إذا رُفض بدء التدفق (عملية أخرى معلّقة أو حالة غير مقروءة) — بلا كتابة."""
+    conflict, known = flow_conflict(user_id, new_state)
+    if not known:
+        bot.send_message(
+            user_id,
+            "⚠️ تعذّرت قراءة حالتك الحالية (خطأ في قاعدة البيانات)، ولم أبدأ العملية "
+            "كي لا أطمس عملية قائمة. أعد المحاولة أو أرسل /cancel.")
+        return True
+    if conflict:
+        bot.send_message(user_id, pending_flow_refusal_text(conflict))
+        return True
+    return False
+
+
 def _begin(bot, admin_id, admin_ids, state, prompt, context=None, cancel_callback='admin::cancel_flow'):
     """حفظ الحالة ثم طلب الإدخال.
 
     الحالة السابقة تُمسح فقط إذا كانت هذه العملية أنشأت حالتها فعلاً ثم فشل
     الطلب/الربط لاحقاً. فشل الحفظ الأول يُبلَّغ عنه بلا أي مسح (قد يكون هناك
-    تدفق سابق سليم يجب ألا يُطمس).
+    تدفق سابق سليم يجب ألا يُطمس). تدفق مختلف معلّق لنفس المستخدم يُرفض صراحةً
+    بدل الكتابة فوقه بصمت.
     """
     if not _is_admin(admin_id, admin_ids):
+        return False
+    if refuse_pending_flow(bot, admin_id, state):
         return False
     context = dict(context or {})
     context['admin_id'] = admin_id
@@ -200,14 +280,6 @@ def _finish(user_id):
         logger.warning("Could not clear admin flow state: %s", type(exc).__name__)
         return False
     return cleared is True
-
-
-def _cancel(bot, user_id, admin_ids, message="✅ تم إلغاء العملية."):
-    if _finish(user_id):
-        bot.send_message(user_id, message)
-    else:
-        bot.send_message(user_id, "❌ تعذّر إلغاء العملية (خطأ في قاعدة البيانات).")
-    return True
 
 
 # ---------------------------------------------------------------------------

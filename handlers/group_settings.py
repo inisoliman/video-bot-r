@@ -7,7 +7,7 @@
 
 import logging
 
-from db_manager import get_bot_setting, set_bot_setting
+from db_manager import get_bot_setting, get_bot_setting_strict, set_bot_setting
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ def _as_bool(value, default):
 
 
 def group_menu_autodelete_enabled():
-    """هل تُحذف رسائل قائمة الجروب بعد ساعة ثم تُعاد لوحة الرد؟ (افتراضياً نعم)."""
+    """هل تُحذف رسائل قائمة الجروب مع الإبقاء على لوحة الرد؟ (افتراضياً نعم)."""
     default = 'true' if DEFAULT_GROUP_MENU_AUTODELETE else 'false'
     try:
         value = get_bot_setting(GROUP_MENU_AUTODELETE_KEY, default)
@@ -37,6 +37,22 @@ def group_menu_autodelete_enabled():
             "Group menu autodelete setting unavailable: %s", type(exc).__name__)
         return DEFAULT_GROUP_MENU_AUTODELETE
     return _as_bool(value, DEFAULT_GROUP_MENU_AUTODELETE)
+
+
+def group_menu_autodelete_state():
+    """ tri-state للعمليات المدمرة: True مفعّل، False متوقف، None غير معروف."""
+    default = 'true' if DEFAULT_GROUP_MENU_AUTODELETE else 'false'
+    try:
+        value = get_bot_setting_strict(GROUP_MENU_AUTODELETE_KEY, default)
+    except Exception as exc:  # noqa: BLE001 - نمنع الحذف عند عدم معرفة الإعداد
+        logger.warning(
+            "Group menu autodelete setting unavailable: %s", type(exc).__name__)
+        return None
+    if str(value).strip().lower() in _TRUE_VALUES:
+        return True
+    if str(value).strip().lower() in _FALSE_VALUES:
+        return False
+    return None
 
 
 def set_group_menu_autodelete(enabled):

@@ -1,7 +1,5 @@
 # handlers/group_handlers.py
 
-import telebot
-from telebot import types
 import logging
 from html import escape as html_escape
 

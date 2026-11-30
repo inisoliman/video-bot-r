@@ -73,8 +73,12 @@ class RealDispatchTestCase(support.OfflineTestCase):
         self.state = None
         self.cleared = []
         self.original_state = (admin_flows.read_state_row, admin_flows.set_user_state,
-                               admin_flows.clear_user_waiting_state)
+                               admin_flows.clear_user_waiting_state,
+                               admin_flows.read_state_row_strict)
         admin_flows.read_state_row = lambda user_id: self.state
+        # حارس البدء يقرأ بالقارئ الصارم: البديل نفسه (لا حالة معلّقة) كي لا تُقرأ
+        # القاعدة الحقيقية المحجوبة في هذه الاختبارات
+        admin_flows.read_state_row_strict = lambda user_id: self.state
         admin_flows.set_user_state = lambda user_id, name, context=None: True
         admin_flows.clear_user_waiting_state = lambda user_id: (self.cleared.append(user_id), True)[1]
         self.addCleanup(lambda: _assign_flow_state(self.original_state))
@@ -99,7 +103,7 @@ class RealDispatchTestCase(support.OfflineTestCase):
 
 def _assign_flow_state(values):
     (admin_flows.read_state_row, admin_flows.set_user_state,
-     admin_flows.clear_user_waiting_state) = values
+     admin_flows.clear_user_waiting_state, admin_flows.read_state_row_strict) = values
 
 
 class AdminDispatchTest(RealDispatchTestCase):
@@ -350,8 +354,10 @@ class StateTruthfulnessTest(support.OfflineTestCase):
 
     def test_prompt_start_requires_confirmed_store(self):
         flows = importlib.import_module('handlers.admin_flows')
-        original = (flows.read_state_row, flows.set_user_state, flows.clear_user_waiting_state)
+        original = (flows.read_state_row, flows.set_user_state, flows.clear_user_waiting_state,
+                    flows.read_state_row_strict)
         flows.read_state_row = lambda uid: None
+        flows.read_state_row_strict = lambda uid: None
         flows.set_user_state = lambda uid, name, ctx=None: False
         self.addCleanup(lambda: _assign_flow_state(original))
         bot = support.FakeBot()
@@ -372,8 +378,11 @@ class CallbackWiringTest(support.OfflineTestCase):
         self.flow_writes = []
         self.flow_clears = []
         self.original_flow = (admin_flows.read_state_row, admin_flows.set_user_state,
-                              admin_flows.clear_user_waiting_state)
+                              admin_flows.clear_user_waiting_state,
+                              admin_flows.read_state_row_strict)
         admin_flows.read_state_row = lambda uid: self.flow_state
+        # البدء يقرأ عبر الحارس الصارم أيضاً (زر بدء تدفق)، فالبديل نفسه للحالتين
+        admin_flows.read_state_row_strict = lambda uid: self.flow_state
         admin_flows.set_user_state = lambda uid, name, ctx=None: (
             self.flow_writes.append((uid, name, ctx)), True)[1]
         admin_flows.clear_user_waiting_state = lambda uid: (self.flow_clears.append(uid), True)[1]
@@ -413,6 +422,10 @@ class CallbackWiringTest(support.OfflineTestCase):
         clear_state = thumbnail_flows.clear_user_waiting_state
         thumbnail_flows.clear_user_waiting_state = lambda uid: (started.append(uid), True)[1]
         self.addCleanup(_restore, thumbnail_flows, 'clear_user_waiting_state', clear_state)
+        # حارس البدء في thumbnails يقرأ بالقارئ الصارم: لا حالة معلّقة (بلا قاعدة)
+        strict_reader = thumbnail_flows.read_state_row_strict
+        thumbnail_flows.read_state_row_strict = lambda uid: None
+        self.addCleanup(_restore, thumbnail_flows, 'read_state_row_strict', strict_reader)
         self.dispatch('admin::set_default_thumb')
         self.assertIn('أرسل الصورة', self.bot.last())
         self.dispatch('admin::manual_thumb')

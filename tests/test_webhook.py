@@ -286,12 +286,61 @@ class ManagementCredentialsTest(WebhookTestBase):
         self.assertNotIn("SECRET-BOT-TOKEN", response.get_data(as_text=True))
 
 
+class MigrationRouteRetirementTest(WebhookTestBase):
+    env_values = {"BASE": True, "WEBHOOK_MANAGEMENT_TOKEN": ADMIN_TOKEN}
+
+    def test_valid_admin_get_and_post_are_disabled_without_side_effects(self):
+        headers = {"X-Admin-Token": ADMIN_TOKEN}
+        for method in ("get", "post"):
+            for query in ("", "&confirm=1"):
+                with self.subTest(method=method, query=query):
+                    with mock.patch.object(self.module, "threading", mock.Mock()) as threading:
+                        with mock.patch("psycopg2.connect") as connect:
+                            response = getattr(self.client, method)(
+                                f"/admin/migrate_database?admin_id={support.ADMIN_ID}{query}",
+                                headers=headers,
+                            )
+                    self.assertEqual(response.status_code, 410)
+                    self.assertEqual(response.get_json()["code"], "migration_disabled")
+                    self.assertIn("لم يتم", response.get_json()["message"])
+                    threading.Thread.assert_not_called()
+                    connect.assert_not_called()
+                    self.assertEqual(self.bot.calls, [])
+
+    def test_missing_or_invalid_admin_id_keeps_validation_responses(self):
+        headers = {"X-Admin-Token": ADMIN_TOKEN}
+        missing = self.client.get("/admin/migrate_database", headers=headers)
+        invalid = self.client.get("/admin/migrate_database?admin_id=invalid", headers=headers)
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.bot.calls, [])
+
+    def test_wrong_admin_is_forbidden_without_side_effects(self):
+        with mock.patch.object(self.module, "threading", mock.Mock()) as threading:
+            with mock.patch("psycopg2.connect") as connect:
+                response = self.client.get(
+                    f"/admin/migrate_database?admin_id={support.OTHER_ADMIN_ID}",
+                    headers={"X-Admin-Token": ADMIN_TOKEN},
+                )
+        self.assertEqual(response.status_code, 403)
+        threading.Thread.assert_not_called()
+        connect.assert_not_called()
+        self.assertEqual(self.bot.calls, [])
+
+
 class SecretFallbackTest(WebhookTestBase):
     env_values = {"BASE": False, "BOT_TOKEN": BOT_TOKEN,
                   "DATABASE_URL": BASE_ENV["DATABASE_URL"],
                   "CHANNEL_ID": BASE_ENV["CHANNEL_ID"],
                   "ADMIN_IDS": BASE_ENV["ADMIN_IDS"],
                   "APP_URL": APP_URL, "WEBHOOK_SECRET": "explicit-webhook-secret"}
+
+    def setUp(self):
+        super().setUp()
+        # بوابة الجهوزية تسبق فحص السر: نعلن عاملاً مكتملاً لهذا الصنف وحده كي
+        # يبقى الرد المتوقّع 403 للسر (لا 503). لا نضبطها في WebhookTestBase كي
+        # يبقى اختبار /ready = 503 أثناء التهيئة صحيحاً.
+        self.module.app.config["READY_STATE"] = "ready"
 
     def test_explicit_webhook_secret_authenticates_and_is_sent_to_telegram(self):
         self.assertEqual(self.module.MANAGEMENT_TOKEN, "explicit-webhook-secret")
@@ -315,6 +364,11 @@ class SecretFallbackTest(WebhookTestBase):
 
 
 class WebhookRouteTest(WebhookTestBase):
+    def setUp(self):
+        super().setUp()
+        # معالجة تحديثات POST تتطلب عاملاً جاهزاً (البوابة ترد 503 قبل ذلك)
+        self.module.app.config["READY_STATE"] = "ready"
+
     def test_valid_update_is_processed(self):
         response = self.post_update(self.message_update())
         self.assertEqual(response.status_code, 200)

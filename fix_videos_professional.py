@@ -27,27 +27,52 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
 ADMIN_IDS = os.getenv("ADMIN_IDS", "").split(",")
 
-if not BOT_TOKEN:
-    logger.error("❌ BOT_TOKEN not found")
-    sys.exit(1)
+# البوت يُنشأ عند الطلب فقط (لا اتصال/تحقق وقت الاستيراد)
+bot = None
 
-if not ADMIN_IDS or not ADMIN_IDS[0]:
-    logger.error("❌ ADMIN_IDS not found")
-    sys.exit(1)
 
-admin_id = int(ADMIN_IDS[0])
+def _require_telegram_config():
+    """يتحقق من إعدادات Telegram ويعيد admin_id الأول، أو None مع سبب مسجّل."""
+    global bot
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        logger.error("❌ BOT_TOKEN not found")
+        return None
+    admin_ids = [part.strip() for part in os.getenv("ADMIN_IDS", "").split(",") if part.strip()]
+    if not admin_ids:
+        logger.error("❌ ADMIN_IDS not found")
+        return None
+    try:
+        admin_id = int(admin_ids[0])
+    except ValueError:
+        logger.error("❌ ADMIN_IDS is not a numeric Telegram user id")
+        return None
+    if bot is None:
+        bot = telebot.TeleBot(token)
+    return admin_id
 
-# إنشاء البوت
-bot = telebot.TeleBot(BOT_TOKEN)
 
-def fix_videos_from_channel():
+def fix_videos_from_channel(telegram_bot=None, admin_id=None):
     """
-    الحل الاحترافي: جلب file_id و thumbnail من القناة مباشرة
+    الحل الاحترافي: جلب file_id و thumbnail من القناة مباشرة.
+
+    ``telegram_bot``/``admin_id`` اختياريان للاختبار: عند تمريرهما لا يُنشأ بوت.
     """
     try:
         logger.info("="*60)
         logger.info("🚀 بدء الإصلاح الاحترافي...")
         logger.info("="*60)
+
+        if telegram_bot is not None:
+            bot_client = telegram_bot
+        else:
+            admin_id = _require_telegram_config()
+            if admin_id is None:
+                return 0
+            bot_client = bot
+        if admin_id is None:
+            logger.error("❌ No admin ID configured")
+            return 0
         
         # جلب الفيديوهات بدون file_id أو بدون thumbnail
         sql = """
@@ -71,6 +96,8 @@ def fix_videos_from_channel():
         failed_count = 0
         
         for i, video in enumerate(videos, 1):
+            copied = None
+            forwarded = None
             try:
                 logger.info(f"\n[{i}/{len(videos)}] معالجة فيديو ID: {video['id']}")
                 
@@ -78,7 +105,7 @@ def fix_videos_from_channel():
                 # هذا يعمل لأننا نرسل لمكان مختلف (الأدمن)
                 try:
                     # نسخ الرسالة للأدمن
-                    copied = bot.copy_message(
+                    copied = bot_client.copy_message(
                         chat_id=admin_id,
                         from_chat_id=video['chat_id'],
                         message_id=video['message_id']
@@ -88,7 +115,7 @@ def fix_videos_from_channel():
                     # لكن copy_message لا يعيد الرسالة الكاملة!
                     # الحل: نستخدم forward ثم نحذفها
                     
-                    forwarded = bot.forward_message(
+                    forwarded = bot_client.forward_message(
                         chat_id=admin_id,
                         from_chat_id=video['chat_id'],
                         message_id=video['message_id']
@@ -99,38 +126,37 @@ def fix_videos_from_channel():
                         new_file_id = forwarded.video.file_id
                         new_thumbnail_id = forwarded.video.thumb.file_id if forwarded.video.thumb else None
                         
-                        # تحديث قاعدة البيانات
+                        # تحديث قاعدة البيانات: commit=True صريح + احتساب فقط عند
+                        # صفٍ مؤكد مُعاد. لا إعادة إرسال/رفع عند نتيجة قاعدة غير مؤكدة.
                         update_sql = """
                             UPDATE video_archive
                             SET file_id = COALESCE(%s, file_id),
                                 thumbnail_file_id = COALESCE(%s, thumbnail_file_id)
                             WHERE id = %s
+                            RETURNING id
                         """
-                        db.execute_query(update_sql, (new_file_id, new_thumbnail_id, video['id']))
-                        
-                        total_updated += 1
-                        logger.info(f"  ✅ تم التحديث: file_id={bool(new_file_id)}, thumbnail={bool(new_thumbnail_id)}")
+                        updated_rows = db.execute_query_strict(
+                            update_sql,
+                            (new_file_id, new_thumbnail_id, video['id']),
+                            fetch="all",
+                            commit=True,
+                        )
+                        if updated_rows:
+                            total_updated += 1
+                            logger.info(f"  ✅ تم التحديث: file_id={bool(new_file_id)}, thumbnail={bool(new_thumbnail_id)}")
+                        else:
+                            failed_count += 1
+                            logger.error(f"  ❌ لم يُؤكَّد تحديث الفيديو {video['id']} (لا صف مطابق أو خطأ قاعدة)")
                     else:
                         logger.warning(f"  ⚠️ الرسالة ليست فيديو!")
                         failed_count += 1
-                    
-                    # حذف الرسائل المنسوخة/المعاد توجيهها
-                    try:
-                        bot.delete_message(admin_id, copied.message_id)
-                    except Exception:
-                        pass
-                    
-                    try:
-                        bot.delete_message(admin_id, forwarded.message_id)
-                    except Exception:
-                        pass
                     
                 except telebot.apihelper.ApiTelegramException as e:
                     if "message to forward not found" in str(e).lower() or "message to copy not found" in str(e).lower():
                         logger.warning(f"  ⚠️ الرسالة محذوفة من القناة")
                         failed_count += 1
                     else:
-                        logger.error(f"  ❌ خطأ Telegram: {e}")
+                        logger.error(f"  ❌ خطأ Telegram: {type(e).__name__}")
                         failed_count += 1
                     continue
                 
@@ -138,9 +164,18 @@ def fix_videos_from_channel():
                 time.sleep(0.3)
                 
             except Exception as e:
-                logger.error(f"  ❌ خطأ في معالجة الفيديو {video['id']}: {e}")
+                logger.error(f"  ❌ خطأ في معالجة الفيديو {video['id']}: {type(e).__name__}")
                 failed_count += 1
                 continue
+            finally:
+                # حذف الرسائل المؤقتة دائماً (نسخ/إعادة توجيه) حتى عند فشل القاعدة
+                for temporary in (copied, forwarded):
+                    if temporary is None:
+                        continue
+                    try:
+                        bot_client.delete_message(admin_id, temporary.message_id)
+                    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
+                        pass
         
         logger.info("\n" + "="*60)
         logger.info("📊 ملخص النتائج:")
@@ -152,19 +187,23 @@ def fix_videos_from_channel():
         return total_updated
         
     except Exception as e:
-        logger.error(f"❌ خطأ فادح: {e}", exc_info=True)
+        logger.error(f"❌ خطأ فادح: {type(e).__name__}", exc_info=True)
         return 0
 
 def main():
     """الدالة الرئيسية"""
     try:
+        admin_id = _require_telegram_config()
+        if admin_id is None:
+            sys.exit(1)
+
         # التحقق من الاتصال بقاعدة البيانات
         logger.info("🔌 الاتصال بقاعدة البيانات...")
         db.ensure_schema()
         logger.info("✅ تم الاتصال بنجاح\n")
-        
+
         # إصلاح الفيديوهات
-        total = fix_videos_from_channel()
+        total = fix_videos_from_channel(bot, admin_id)
         
         if total > 0:
             logger.info(f"\n🎉 تم! إصلاح {total} فيديو")
@@ -175,7 +214,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("\n⚠️ تم الإيقاف بواسطة المستخدم")
     except Exception as e:
-        logger.error(f"❌ خطأ فادح: {e}", exc_info=True)
+        logger.error(f"❌ خطأ فادح: {type(e).__name__}", exc_info=True)
         sys.exit(1)
 
 if __name__ == "__main__":

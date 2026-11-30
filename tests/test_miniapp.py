@@ -537,6 +537,32 @@ class InitDataTest(MiniAppTestBase):
         self.assertIsNone(miniapp.validate_init_data(valid + "&hash=deadbeef",
                                                      bot_token=BOT_TOKEN, now=NOW))
 
+    def test_malformed_hash_formats_are_rejected_without_exception(self):
+        valid = init_data(BOT_TOKEN)
+        prefix = valid.rsplit("&hash=", 1)[0]
+        hostile_hashes = (
+            "م",                         # literal Arabic
+            "%D9%85",                    # percent-encoded Arabic
+            "%EF%BF%BD",                 # invalid UTF-8 decoded as replacement
+            "g" * 64,                    # non-hex ASCII
+            "0" * 63,                    # wrong length
+            "A" * 64,                    # uppercase is not Telegram's contract
+        )
+        for hostile_hash in hostile_hashes:
+            with self.subTest(hostile_hash=hostile_hash):
+                self.assertIsNone(miniapp.validate_init_data(
+                    prefix + "&hash=" + hostile_hash, bot_token=BOT_TOKEN, now=NOW))
+
+    def test_signed_unicode_user_data_remains_valid(self):
+        unicode_user = json.dumps(
+            {"id": support.MEMBER_ID, "first_name": "مستخدم عربي", "username": "عربي"},
+            ensure_ascii=False,
+        )
+        signed = init_data(BOT_TOKEN, extra={"user": unicode_user})
+        verified = miniapp.validate_init_data(signed, bot_token=BOT_TOKEN, now=NOW)
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["user"]["first_name"], "مستخدم عربي")
+
     def test_wrong_bot_token_is_rejected(self):
         self.assertIsNone(miniapp.validate_init_data(init_data("1:other"), bot_token=BOT_TOKEN,
                                                      now=NOW))
@@ -581,6 +607,20 @@ class FavoriteApiTest(MiniAppTestBase):
         other = init_data("999999:OTHER-TOKEN", user_id=support.OTHER_MEMBER_ID)
         response = self.favorite({"video_id": 2, "action": "add", "initData": other})
         self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.fake.writes(), [])
+
+    def test_malformed_hash_is_401_and_writes_nothing(self):
+        valid = init_data(BOT_TOKEN)
+        prefix = valid.rsplit("&hash=", 1)[0]
+        for hostile_hash in ("م", "%D9%85", "%EF%BF%BD", "g" * 64, "0" * 63):
+            with self.subTest(hostile_hash=hostile_hash):
+                response = self.favorite({
+                    "video_id": 2,
+                    "action": "add",
+                    "initData": prefix + "&hash=" + hostile_hash,
+                })
+                self.assertEqual(response.status_code, 401)
+                self.assertIsInstance(response.get_json(), dict)
         self.assertEqual(self.fake.writes(), [])
 
     def test_stale_auth_date_is_401_and_writes_nothing(self):

@@ -1,7 +1,10 @@
 import json
 import logging
+import re
 from typing import Optional, Dict, Any, Callable
-from db_manager import set_user_state, get_user_state, clear_user_state
+from db_manager import (
+    set_user_state, get_user_state, get_user_state_strict, clear_user_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,10 @@ TEXT_INPUT_STATES = frozenset({
     'waiting_search_query',
 }) | ADMIN_PROMPT_STATES
 
+# /cancel يُطابق أول كلمة فقط: /cancel أو /cancel@اسم (بأي حالة أحرف) مع وسائط.
+_CANCEL_TOKEN_RE = re.compile(r"/cancel(?:@([A-Za-z0-9_]+))?\Z")
+_BOT_USERNAME_RE = re.compile(r"[A-Za-z0-9_]+")
+
 # State constants
 class States:
     WAITING_CHANNEL_ID = "waiting_channel_id"
@@ -76,13 +83,50 @@ def _parse_context(raw) -> Dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def read_state_row(user_id: int) -> Optional[Dict[str, Any]]:
-    """صف الحالة المخزّن (state + context) بعد تطبيع JSONB النصي، أو None."""
+def _chat_is_private(message) -> bool:
+    """محادثة خاصة مؤكدة فقط؛ النوع الغائب أو أي نوع آخر ليس خاصاً."""
+    return getattr(getattr(message, 'chat', None), 'type', None) == 'private'
+
+
+def _clean_username(value) -> str:
+    """اسم مستخدم صالح بلا '@'، أو '' لأي قيمة غير نصية/غير صالحة."""
+    name = value.strip().lstrip('@') if isinstance(value, str) else ''
+    return name if _BOT_USERNAME_RE.fullmatch(name) else ''
+
+
+def _bot_username(bot) -> str:
+    """اسم هذا البوت بلا '@' من قيمة معلنة أو حقل الكاش ``_user``، و'' إن تعذّر.
+
+    نقرأ حقل كاش TeleBot ``_user`` مباشرةً ولا نقيّم خاصية ``bot.user``، لأن تلك
+    الخاصية تستدعي get_me عند البرودة؛ فلا شبكة في مسار الرسائل. تعذّر الاسم يعني
+    «لا أستطيع تأكيد أنه اسمي».
+    """
+    declared = _clean_username(getattr(bot, 'username', None))
+    if declared:
+        return declared
     try:
-        result = get_user_state(user_id)
-    except Exception as exc:
-        logger.error("Could not read user state for %s: %s", user_id, type(exc).__name__)
+        cached_user = getattr(bot, '_user', None)
+    except Exception as exc:  # noqa: BLE001 - تعذّر الاسم لا يوقف توجيه الرسائل
+        logger.warning("Could not read the cached bot user: %s", type(exc).__name__)
+        return ''
+    return _clean_username(getattr(cached_user, 'username', None))
+
+
+def _cancel_target(text: str) -> Optional[str]:
+    """اسم البوت بعد أمر /cancel ('' لأمر مجرّد)، أو None إن لم يكن /cancel دقيقاً.
+
+    الكلمة الأولى وحدها تُفحص، فالأمر بمسافات/وسائط إضافية مقبول. ``/cancelled``
+    ليست أمراً، و``/cancel@OtherBot`` تُعيد اسم «OtherBot» كي يقرر المستدعي رفضها.
+    """
+    token = text.split(None, 1)[0] if text else ""
+    match = _CANCEL_TOKEN_RE.fullmatch(token)
+    if not match:
         return None
+    return match.group(1) or ""
+
+
+def _shape_state_row(result) -> Optional[Dict[str, Any]]:
+    """صف الحالة (state + context) بعد تطبيع JSONB النصي، أو None إن كان فارغاً."""
     if not result:
         return None
     if hasattr(result, 'get'):
@@ -92,6 +136,26 @@ def read_state_row(user_id: int) -> Optional[Dict[str, Any]]:
         state = getattr(result, 'state', None)
         raw_context = getattr(result, 'context', None)
     return {'state': state, 'context': _parse_context(raw_context)}
+
+
+def read_state_row(user_id: int) -> Optional[Dict[str, Any]]:
+    """صف الحالة المخزّن (state + context) بعد تطبيع JSONB النصي، أو None."""
+    try:
+        result = get_user_state(user_id)
+    except Exception as exc:
+        logger.error("Could not read user state for %s: %s", user_id, type(exc).__name__)
+        return None
+    return _shape_state_row(result)
+
+
+def read_state_row_strict(user_id: int) -> Optional[Dict[str, Any]]:
+    """مثل ``read_state_row`` لكن فشل القاعدة يُرفع بدل أن يُحوَّل إلى None.
+
+    None هنا تعني «لا صف مخزّن» فقط، فلا يختلط غياب الحالة بخطأ قراءة. حرّاس
+    التدفقات المعلّقة يستخدمونها ليفشلوا مغلقين عند الخطأ (المستدعي يلتقط الاستثناء).
+    التحليل نفسه (``_shape_state_row``) مستخدم في الحالتين بلا فرق في القراءة.
+    """
+    return _shape_state_row(get_user_state_strict(user_id))
 
 
 class StateManager:
@@ -146,14 +210,34 @@ class StateManager:
         return True
 
     def handle_message(self, message, bot):
-        """Handle incoming message based on user state."""
+        """Handle incoming message based on user state.
+
+        الحالة مخزّنة بمفتاح user_id فقط بينما الرسائل تصل من كل المحادثات، لذلك:
+        - /cancel مركزي: ``/cancel`` أو ``/cancel@هذا البوت`` (الاسم غير حساس لحالة
+          الأحرف) مع وسائط/مسافات، ولا يشمل ``/cancelled``.
+        - خارج المحادثة الخاصة يُستهلك الأمر (True) بلا قراءة حالة ولا مسح ولا رد:
+          تمريره إلى TeleBot يصل إلى معالج /cancel القديم الذي يمسح بمفتاح user_id
+          نفسه، فيلغي محادثة خاصة أخرى. وفي الخاص يُنفَّذ الإلغاء، والأمر الموجّه
+          لبوت آخر يُستهلك بلا إلغاء (TeleBot يحذف لاحقة @ من اسم الأمر).
+        - حالات النص المعروفة (TEXT_INPUT_STATES) خاصة، فلا تستهلكها رسالة مجموعة
+          أو قناة: تُقرأ الحالة للتصنيف فقط، ثم تُعاد False بلا مسح ولا استدعاء
+          معالج، وتُترك للمعالجات العادية.
+        """
         user_id = message.from_user.id
         text = (getattr(message, 'text', None) or "").strip()
+        is_private = _chat_is_private(message)
 
-        # /cancel يُعالج قبل توجيه أي حالة، فلا يستهلكه معالج حالة ولا يصل كعنوان/رد.
-        # يمسح الحالة المحفوظة دائماً، ويؤكد الإلغاء فقط إن كانت هناك عملية قائمة
-        # ونجح مسحها فعلاً (فشل المسح يُبلَّغ صراحةً بدل إعلان نجاح وهمي).
-        if text == "/cancel" or text.startswith("/cancel "):
+        cancel_target = _cancel_target(text)
+        if cancel_target is not None:
+            # خارج الخاص: نستهلك الأمر (True) بلا قراءة حالة ولا مسح ولا رد. تركه
+            # لمعالجات TeleBot يصل إلى معالج /cancel القديم الذي يمسح بمفتاح
+            # user_id نفسه، فيلغي محادثة خاصة أخرى من مجموعة/قناة.
+            if not is_private:
+                return True
+            if cancel_target and _bot_username(bot).casefold() != cancel_target.casefold():
+                return True  # ليست لنا: لا إلغاء ولا تمرير إلى معالج /cancel العام
+            # يمسح الحالة المحفوظة دائماً، ويؤكد الإلغاء فقط إن كانت هناك عملية قائمة
+            # ونجح مسحها فعلاً (فشل المسح يُبلَّغ صراحةً بدل إعلان نجاح وهمي).
             had_state = self.get_state(user_id) is not None
             cleared = self.clear_state(user_id)
             if not cleared:
@@ -171,6 +255,12 @@ class StateManager:
 
         state = user_state['state']
         context = user_state.get('context') or {}
+
+        # الحالة مخزّنة بمفتاح user_id وحده، وhandle_message تُستدعى لكل رسالة
+        # (webhook_bot.process_update) بلا نظر إلى نوع المحادثة؛ فرسالة مجموعة/قناة
+        # لا تمسّ حالة نصية خاصة (بحث/عنوان/تعليق/أدمن) ولا تستهلكها.
+        if not is_private and state in TEXT_INPUT_STATES:
+            return False
 
         # الأوامر لا تدخل حالة نصية مفتوحة (مثل عنوان جديد أو رد)
         if text.startswith("/") and state in TEXT_INPUT_STATES:
@@ -193,8 +283,9 @@ class StateManager:
                 # Call the appropriate handler
                 self.handlers[state](message, bot, context)
                 return True
-            except Exception as e:
-                logger.error(f"Error handling state '{state}' for user {user_id}: {e}")
+            except Exception as exc:
+                logger.error("Error handling state '%s' for user %s: %s",
+                             state, user_id, type(exc).__name__)
                 # لا ندّعي إلغاءً تم فعلاً إلا إذا أكدت القاعدة المسح
                 if self.clear_state(user_id) is True:
                     bot.reply_to(message, "حدث خطأ. تم إلغاء العملية الحالية.")

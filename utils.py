@@ -168,8 +168,15 @@ def extract_video_metadata(caption, file_name=""):
 
     if raw_name:
         cleaned_name = re.sub(r'^[\d\s\W_-]+', '', raw_name).strip()
-        cleaned_name = re.sub(r'(الحلقة|الموسم|episode|season|S|E)\s*(\d+|[^\s\d]+)', '', cleaned_name, re.IGNORECASE).strip()
-        cleaned_name = re.sub(r'\b(مترجم|مدبلج|عربي|HD|1080p|720p|480p|360p|جودة عالية|جودة متعددة)\b', '', cleaned_name, re.IGNORECASE).strip()
+        # أعلام صريحة: كانت IGNORECASE تُمرَّر موضعياً فتُقرأ count=2 وتضيع الأعلام.
+        # حدود محافظة: كلمات الحلقة/الموسم كما هي؛ ومؤشرا S/E مفردان بشرط حدّي
+        # كلمة ورقم (S02/E05 أو S02E05) حتى لا تُقتطع كلمات مثل Squid/Escape.
+        cleaned_name = re.sub(
+            r'(?:الحلقة|الموسم|episode|season)\s*(?:\d+|[^\s\d]+)',
+            '', cleaned_name, flags=re.IGNORECASE).strip()
+        cleaned_name = re.sub(r'\b(?:[SE]\d+)+\b', '', cleaned_name,
+                              flags=re.IGNORECASE).strip()
+        cleaned_name = re.sub(r'\b(مترجم|مدبلج|عربي|HD|1080p|720p|480p|360p|جودة عالية|جودة متعددة)\b', '', cleaned_name, flags=re.IGNORECASE).strip()
         cleaned_name = re.sub(r'[\s\W_-]+$', '', cleaned_name).strip()
         cleaned_name = re.sub(r'\s{2,}', ' ', cleaned_name).strip()
 

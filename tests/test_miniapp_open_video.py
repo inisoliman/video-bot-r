@@ -171,8 +171,8 @@ class OpenVideoTestBase(support.OfflineTestCase):
         for name in FAKE_NAMES:
             setattr(db_manager, name, getattr(self.db, name))
             self.addCleanup(setattr, db_manager, name, _REAL_DB.get(name))
-        # helpers يستورد get_required_channels بالاسم في المستوى الأعلى: نستبدل
-        # المرجع المستخدم فعلاً في helpers ثم نعيده أصلاً بعد الاختبار.
+        # helpers يقرأ القنوات المطلوبة بمسار صارم من db_manager: نستبدل المرجع
+        # المستخدم فعلاً في helpers (fetch_admin_required_channels) ثم نعيده أصلاً.
         patcher = mock.patch.dict(os.environ, BASE_ENV)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -187,9 +187,9 @@ class OpenVideoTestBase(support.OfflineTestCase):
 
         self.addCleanup(setattr, helpers, "check_subscription", original)
         helpers.check_subscription = spy
-        self._original_channels = helpers.get_required_channels
-        helpers.get_required_channels = fake_db.get_required_channels
-        self.addCleanup(setattr, helpers, "get_required_channels",
+        self._original_channels = helpers.fetch_admin_required_channels
+        helpers.fetch_admin_required_channels = fake_db.get_required_channels
+        self.addCleanup(setattr, helpers, "fetch_admin_required_channels",
                         self._original_channels)
         miniapp.reset_open_video_guards()
         self.addCleanup(miniapp.reset_open_video_guards)
@@ -356,6 +356,18 @@ class AuthTest(OpenVideoTestBase):
         self.assertEqual(self.post(self.ok_payload(initData=forged)).status_code, 401)
         self.assertEqual(self.db.calls, [])
 
+    def test_malformed_hash_is_401_without_side_effects(self):
+        valid = make_init_data()
+        prefix = valid.rsplit("&hash=", 1)[0]
+        for hostile_hash in ("م", "%D9%85", "%EF%BF%BD", "g" * 64, "0" * 63):
+            with self.subTest(hostile_hash=hostile_hash):
+                response = self.post(self.ok_payload(
+                    initData=prefix + "&hash=" + hostile_hash))
+                self.assertEqual(response.status_code, 401)
+                self.assertIsInstance(response.get_json(), dict)
+        self.assertEqual(self.db.calls, [])
+        self.assertEqual(self.bot.calls, [])
+
     def test_stale_auth_date_is_401(self):
         stale = make_init_data(auth_date=NOW - 24 * 3600 - 10)
         response = self.post(self.ok_payload(initData=stale), now=NOW)
@@ -437,7 +449,7 @@ class ValidationTest(OpenVideoTestBase):
     def test_subscription_channels_lookup_error_fails_closed(self):
         def boom():
             raise RuntimeError("db down")
-        helpers.get_required_channels = boom
+        helpers.fetch_admin_required_channels = boom
         response = self.post(self.ok_payload())
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.bot.delivered(), [])

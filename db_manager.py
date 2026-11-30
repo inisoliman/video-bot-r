@@ -154,6 +154,8 @@ GROUP_CLEANUP_TABLE_DDL = """
         delete_at TIMESTAMP NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
         attempts INTEGER NOT NULL DEFAULT 0,
+        claimed_at TIMESTAMP,
+        claim_token TEXT,
         last_error TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE (chat_id, message_id)
@@ -169,6 +171,16 @@ def _group_cleanup_schema_statements():
             'group_message_cleanup_due_idx',
             "CREATE INDEX IF NOT EXISTS group_message_cleanup_due_idx "
             "ON group_message_cleanup (status, delete_at)"
+        ),
+        (
+            'group_message_cleanup_claimed_at',
+            "ALTER TABLE group_message_cleanup "
+            "ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP"
+        ),
+        (
+            'group_message_cleanup_claim_token',
+            "ALTER TABLE group_message_cleanup "
+            "ADD COLUMN IF NOT EXISTS claim_token TEXT"
         ),
     ]
 
@@ -1010,6 +1022,19 @@ def set_user_state(user_id: int, state: str, context: dict = None):
 def get_user_state(user_id: int):
     return execute_query("SELECT state, context FROM user_states WHERE user_id = %s", (user_id,), fetch="one")
 
+def get_user_state_strict(user_id: int):
+    """قراءة حالة المستخدم بلا ابتلاع: فشل القاعدة يُرفع بدل أن يصير None.
+
+    حرّاس التدفقات المعلّقة يحتاجون التمييز بين «لا صف» و«فشل قراءة»؛ القارئ
+    المتساهل أعلاه يعيد None في الحالتين فيُقبل إدخال غير معروف. هذه النسخة
+    واحدة الاستعلام ونفس الصف، والفارق الوحيد أن الخطأ لا يُحوَّل إلى قيمة.
+    """
+    return execute_query_strict(
+        "SELECT state, context FROM user_states WHERE user_id = %s",
+        (user_id,),
+        fetch="one",
+    )
+
 def clear_user_state(user_id: int):
     return execute_query("DELETE FROM user_states WHERE user_id = %s", (user_id,), commit=True)
 
@@ -1019,10 +1044,20 @@ def is_video_favorite(user_id, video_id):
     return bool(res)
 
 def add_to_favorites(user_id, video_id):
-    return execute_query("INSERT INTO user_favorites (user_id, video_id) VALUES (%s, %s) ON CONFLICT (user_id, video_id) DO NOTHING", (user_id, video_id), commit=True)
+    """إضافة للمفضلة: True فقط بعد تأكيد الالتزام؛ فشل/التزام غير مؤكد يُرفع.
+
+    لا تُعاد False عند فشل القاعدة (كانت تُقرأ كنجاح في الواجهة)؛ المستدعي يعامل
+    الاستثناء كفشل صريح.
+    """
+    return bool(execute_query_strict(
+        "INSERT INTO user_favorites (user_id, video_id) VALUES (%s, %s) ON CONFLICT (user_id, video_id) DO NOTHING",
+        (user_id, video_id), commit=True))
 
 def remove_from_favorites(user_id, video_id):
-    return execute_query("DELETE FROM user_favorites WHERE user_id = %s AND video_id = %s", (user_id, video_id), commit=True)
+    """إزالة من المفضلة: True بعد تأكيد الالتزام؛ فشل القاعدة يُرفع (لا False وهمي)."""
+    return bool(execute_query_strict(
+        "DELETE FROM user_favorites WHERE user_id = %s AND video_id = %s",
+        (user_id, video_id), commit=True))
 
 def get_user_favorites(user_id, page=0):
     offset = page * VIDEOS_PER_PAGE
@@ -1058,21 +1093,49 @@ def get_user_history(user_id, page=0):
     total = execute_query("SELECT COUNT(*) as count FROM user_history WHERE user_id = %s", (user_id,), fetch="one")
     return videos, row_count(total)
 
+# جداول بيانات المستخدم التي تُحذف مع حسابه: قائمة مغلقة ثابتة (لا مدخلات خارجية).
+# التعليقات والأرشيف وتاريخ المحادثات سجلات تاريخية ولا تُوسَّع إليها هذه القائمة.
+_BOT_USER_DATA_TABLES = ('user_states', 'user_favorites', 'user_history', 'video_ratings')
+
+
 # --- دالة حذف المشترك (لحل خطأ البث 403) ---
 def delete_bot_user(user_id):
-    """حذف المستخدم من جدول المشتركين.
+    """حذف بيانات المستخدم وصفّه من ``bot_users`` في معاملة واحدة على اتصال واحد.
+
+    الحذف يقتصر على ``_BOT_USER_DATA_TABLES`` ثم ``bot_users``، والتزام واحد فقط
+    بعد نجاح الجميع. صف ``bot_users`` هو المرجع: ``RETURNING user_id`` بلا صف يعني
+    أن المستخدم غير موجود أصلاً => تراجع كامل (فلا تُحذف بيانات يتيمة) و``False``.
 
     Returns:
-        True فقط بعد تأكيد حذف الصف من ``bot_users`` وبقية الجداول المرتبطة.
+        True: التأثير مؤكد (صف موجود حُذف) بعد التزام ناجح واحد.
+        False: المستخدم غير موجود => تراجع، لا تغييرات.
+    Raises:
+        Exception: فشل عبارة قبل الالتزام => تراجع كامل ثم يُرفع الاستثناء.
+        CommitOutcomeUnknown: فشل الالتزام نفسه => النتيجة غير مؤكدة ولا تُعاد تلقائياً.
     """
-    for table in ('user_states', 'user_favorites', 'user_history', 'video_ratings'):
-        if execute_query("DELETE FROM %s WHERE user_id = %%s" % table, (user_id,), commit=True) is not True:
-            logger.warning("Broadcast cleanup failed while deleting %s row from %s", user_id, table)
-            return False
-    if execute_query("DELETE FROM bot_users WHERE user_id = %s", (user_id,), commit=True) is not True:
-        logger.warning("Broadcast cleanup failed while deleting %s from bot_users", user_id)
-        return False
-    return True
+    with get_db_connection() as conn:
+        commits = 0
+        try:
+            with conn.cursor(cursor_factory=DictCursor) as c:
+                for table in _BOT_USER_DATA_TABLES:
+                    c.execute("DELETE FROM " + quote_identifier(table) + " WHERE user_id = %s",
+                              (user_id,))
+                c.execute("DELETE FROM bot_users WHERE user_id = %s RETURNING user_id",
+                          (user_id,))
+                if not c.fetchone():
+                    conn.rollback()
+                    logger.warning("Bot user %s is already absent; nothing was removed", user_id)
+                    return False
+            commits += 1
+            conn.commit()
+            return True
+        except Exception as exc:
+            if commits:
+                # لا تراجع ولا إعادة: قد تكون المعاملة التزمت فعلاً
+                logger.error("Bot user delete commit outcome unknown: %s", type(exc).__name__)
+                raise CommitOutcomeUnknown('bot user delete commit failed') from exc
+            _rollback_quietly(conn)
+            raise
 
 def move_videos_bulk(video_ids, new_category_id):
     """
@@ -1154,7 +1217,7 @@ def get_all_comments(page=0, unread_only=False):
     
     where_clause = "WHERE c.is_read = FALSE" if unread_only else ""
     
-    comments_query = _comment_with_video_select(where_clause, "ORDER BY c.created_at DESC") + "LIMIT %s OFFSET %s"
+    comments_query = _comment_with_video_select(where_clause, "ORDER BY c.created_at DESC, c.id DESC") + "LIMIT %s OFFSET %s"
     comments = execute_query_strict(comments_query, (COMMENTS_PER_PAGE, offset), fetch="all")
     
     count_query = f"SELECT COUNT(*) as count FROM video_comments c {where_clause}"
@@ -1365,7 +1428,12 @@ def get_thread_messages(comment_id, page=0, page_size=THREAD_PAGE_SIZE, order='a
 
 
 def get_latest_thread_message(comment_id):
-    result = execute_query(
+    """آخر رسالة في محادثة التعليق، أو None إن لم توجد.
+
+    قراءة صارمة: فشل القاعدة يُرفع بدل None، فيبقى None دالاً على «لا رسالة»
+    وحدها. المستدعون يحفظون مسوداتهم عند الاستثناء ولا يعالجونه كخيط فارغ.
+    """
+    return execute_query_strict(
         """
         SELECT id, comment_id, author_role, author_id, body, origin, created_at
         FROM video_comment_messages
@@ -1376,7 +1444,6 @@ def get_latest_thread_message(comment_id):
         (comment_id,),
         fetch='one'
     )
-    return result
 
 
 def get_thread_message_count(comment_id):
@@ -1526,9 +1593,10 @@ def delete_all_comments():
     حذف جميع التعليقات من قاعدة البيانات.
     
     Returns:
-        عدد التعليقات المحذوفة
+        عدد التعليقات المحذوفة (int). فشل القاعدة يُرفع (الالتزام غير مؤكد:
+        لا إعادة محاولة ولا ادّعاء حذف صفري).
     """
-    result = execute_query("DELETE FROM video_comments RETURNING id", fetch="all", commit=True)
+    result = execute_query_strict("DELETE FROM video_comments RETURNING id", fetch="all", commit=True)
     return len(result) if result else 0
 
 def delete_user_comments(user_id):
@@ -1539,9 +1607,9 @@ def delete_user_comments(user_id):
         user_id: رقم المستخدم
     
     Returns:
-        عدد التعليقات المحذوفة
+        عدد التعليقات المحذوفة (int). فشل القاعدة يُرفع (لا صفر وهمي).
     """
-    result = execute_query("DELETE FROM video_comments WHERE user_id = %s RETURNING id", (user_id,), fetch="all", commit=True)
+    result = execute_query_strict("DELETE FROM video_comments WHERE user_id = %s RETURNING id", (user_id,), fetch="all", commit=True)
     return len(result) if result else 0
 
 def delete_old_comments(days=30):
@@ -1552,14 +1620,14 @@ def delete_old_comments(days=30):
         days: عدد الأيام (افتراضي 30)
     
     Returns:
-        عدد التعليقات المحذوفة
+        عدد التعليقات المحذوفة (int). فشل القاعدة يُرفع (لا صفر وهمي).
     """
     query = """
         DELETE FROM video_comments 
         WHERE created_at < NOW() - make_interval(days => %s)
         RETURNING id
     """
-    result = execute_query(query, (days,), fetch="all", commit=True)
+    result = execute_query_strict(query, (days,), fetch="all", commit=True)
     return len(result) if result else 0
 
 def get_comments_stats():
@@ -1614,7 +1682,7 @@ def search_videos_for_inline(query, offset=0, limit=50):
             ORDER BY v.view_count DESC, avg_rating DESC
             LIMIT %s OFFSET %s
         """
-        return execute_query(sql, (limit, offset), fetch="all")
+        return execute_query_strict(sql, (limit, offset), fetch="all")
     
     # بحث ذكي (Smart Search) مع 4 مستويات للأهمية:
     # 1. تطابق تام (Exact Match)
@@ -1666,7 +1734,7 @@ def search_videos_for_inline(query, offset=0, limit=50):
     word_pattern = f"% {query} %"           # % يوسف %
     contains_pattern = f"%{query}%"         # %يوسف%
     
-    return execute_query(sql, (
+    return execute_query_strict(sql, (
         contains_pattern, contains_pattern, contains_pattern, contains_pattern,  # WHERE (للفلترة العامة)
         
         exact_pattern, exact_pattern, exact_pattern,           # Case 0: Exact (caption / display_title / file_name)
@@ -1797,6 +1865,19 @@ def get_bot_setting(key, default=None):
     result = execute_query(sql_query, (key,), fetch="one")
     return result[0] if result else default
 
+
+def get_bot_setting_strict(key, default=None):
+    """قراءة إعداد ترفع أخطاء قاعدة البيانات بدلاً من ابتلاعها.
+
+    تُستخدم للقرارات المدمّرة التي يجب ألا تعمل عند تعذر معرفة الإعداد.
+    غياب الصف قيمة صريحة ويعيد default، أما فشل الاتصال أو الاستعلام فيرتفع.
+    """
+    sql_query = "SELECT setting_value FROM bot_settings WHERE setting_key = %s"
+    result = execute_query_strict(sql_query, (key,), fetch="one")
+    if not result:
+        return default
+    return result[0]
+
 def set_default_thumbnail(file_id):
     """تعيين الصورة المصغرة الافتراضية للبوت"""
     return set_bot_setting('default_thumbnail_file_id', file_id)
@@ -1816,101 +1897,211 @@ def ensure_schema():
 # ==============================================================================
 
 def enqueue_group_message_deletion(chat_id, message_id, delay_seconds, kind='message'):
-    """جدولة حذف رسالة أرسلها البوت إلى جروب بعد ``delay_seconds``.
-
-    الحساب على ساعة قاعدة البيانات (CURRENT_TIMESTAMP) لا على ساعة العملية،
-    فلا يفسد الموعد فرق التوقيت أو إعادة التشغيل. التكرار لنفس الرسالة يحدّث
-    الموعد بدل إنشاء صفوف مكررة.
-    """
+    """جدولة حذف رسالة مرة واحدة دون تغيير صف قائم."""
     query = """
         INSERT INTO group_message_cleanup (chat_id, message_id, kind, delete_at)
         VALUES (%s, %s, %s, CURRENT_TIMESTAMP + INTERVAL %s)
-        ON CONFLICT (chat_id, message_id) DO UPDATE SET
-            kind = EXCLUDED.kind,
-            delete_at = EXCLUDED.delete_at,
-            status = 'pending',
-            last_error = NULL
+        ON CONFLICT (chat_id, message_id) DO NOTHING
         RETURNING id
     """
     row = execute_query_strict(
         query, (chat_id, message_id, kind, f"{int(delay_seconds)} seconds"),
         fetch="one", commit=True)
-    return row['id'] if row else None
+    if row:
+        return row['id']
+    existing = execute_query_strict(
+        "SELECT id FROM group_message_cleanup WHERE chat_id = %s AND message_id = %s",
+        (chat_id, message_id), fetch="one")
+    return existing['id'] if existing else None
 
 
 def mark_group_message_anchor(chat_id, message_id, delay_seconds):
-    """تثبيت رسالة الترحيب كـ«مرساة» تحمل لوحة الرد، مع موعد استبدالها.
+    """تثبيت رسالة ترحيب كمرساة محمية مع قفل المحادثة.
 
-    تُدرَج إن لم تكن مسجّلة (مثلاً أُرسلت أثناء إيقاف الجدولة)، وتُعاد جدولتها
-    من جديد عند كل استبدال.
+    لا يُعاد تشغيل صف موجود، ولا تُستأنف رسالة ملغاة أو منتهية. المرساة
+    الأحدث فقط تصبح ``protected``؛ أما المراسي الأقدم فتتحول إلى حذف فقط.
     """
-    query = """
-        INSERT INTO group_message_cleanup (chat_id, message_id, kind, delete_at)
-        VALUES (%s, %s, 'anchor', CURRENT_TIMESTAMP + INTERVAL %s)
-        ON CONFLICT (chat_id, message_id) DO UPDATE SET
-            kind = 'anchor',
-            delete_at = EXCLUDED.delete_at,
-            status = 'pending',
-            last_error = NULL
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=DictCursor) as c:
+            c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                      (str(chat_id),))
+            c.execute("""
+                SELECT id, message_id, kind, status
+                FROM group_message_cleanup
+                WHERE chat_id = %s AND message_id = %s
+                FOR UPDATE
+            """, (chat_id, message_id))
+            existing = c.fetchone()
+            if existing:
+                if existing.get('kind') == 'anchor' and existing.get('status') == 'protected':
+                    conn.commit()
+                    return True
+                if existing.get('status') in ('cancelled', 'done', 'skipped'):
+                    conn.commit()
+                    return True
+                if existing.get('kind') != 'anchor':
+                    if existing.get('status') == 'pending':
+                        # ``record_sent`` enqueues the welcome as an ordinary
+                        # pending row before the explicit /start handler marks it.
+                        # Only that known pending state may be promoted.
+                        pass
+                    else:
+                        # A deleting row is already in flight; terminal rows were
+                        # handled above. Neither may be resurrected by a late mark.
+                        conn.commit()
+                        return True
+            c.execute("""
+                SELECT id, message_id
+                FROM group_message_cleanup
+                WHERE chat_id = %s AND kind = 'anchor'
+                  AND status IN ('pending', 'deleting', 'protected')
+                ORDER BY message_id DESC, id DESC
+                LIMIT 1
+                FOR UPDATE
+            """, (chat_id,))
+            current = c.fetchone()
+            if current and int(current['message_id']) > int(message_id):
+                c.execute("""
+                    UPDATE group_message_cleanup
+                    SET kind = 'message', status = 'pending', delete_at = CURRENT_TIMESTAMP,
+                        claimed_at = NULL, claim_token = NULL, last_error = NULL
+                    WHERE chat_id = %s AND message_id = %s AND id <> %s
+                      AND status IN ('pending', 'deleting', 'protected')
+                """, (chat_id, message_id, current['id']))
+                conn.commit()
+                return True
+            if current:
+                c.execute("""
+                    UPDATE group_message_cleanup
+                    SET kind = 'message', status = 'pending', delete_at = CURRENT_TIMESTAMP,
+                        claimed_at = NULL, claim_token = NULL, last_error = NULL
+                    WHERE chat_id = %s AND kind = 'anchor'
+                      AND status IN ('pending', 'deleting', 'protected')
+                """, (chat_id,))
+            c.execute("""
+                INSERT INTO group_message_cleanup (chat_id, message_id, kind, status, delete_at)
+                VALUES (%s, %s, 'anchor', 'protected', CURRENT_TIMESTAMP + INTERVAL %s)
+                ON CONFLICT (chat_id, message_id) DO UPDATE SET
+                    kind = 'anchor', status = 'protected',
+                    delete_at = EXCLUDED.delete_at, claimed_at = NULL,
+                    claim_token = NULL, last_error = NULL
+            """, (chat_id, message_id, f"{int(delay_seconds)} seconds"))
+            conn.commit()
+    return True
+
+
+def normalize_group_anchors():
+    """توحيد المراسي النشطة لكل محادثة دون resurrect أو إرسال رسالة.
+
+    لكل محادثة تُختار أحدث رسالة نشطة بـ``message_id DESC, id DESC`` وتصبح
+    ``protected``. المراسي الأقدم فقط تتحول إلى ``message`` للحذف فقط.
     """
-    return execute_query_strict(
-        query, (chat_id, message_id, f"{int(delay_seconds)} seconds"),
-        commit=True)
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=DictCursor) as c:
+            c.execute("""
+                SELECT DISTINCT chat_id
+                FROM group_message_cleanup
+                WHERE kind = 'anchor'
+                  AND status IN ('pending', 'deleting', 'protected')
+                ORDER BY chat_id
+            """)
+            chat_ids = [row['chat_id'] for row in c.fetchall()]
+            for chat_id in chat_ids:
+                c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                          (str(chat_id),))
+                c.execute("""
+                    SELECT id, message_id
+                    FROM group_message_cleanup
+                    WHERE chat_id = %s AND kind = 'anchor'
+                      AND status IN ('pending', 'deleting', 'protected')
+                    ORDER BY message_id DESC, id DESC
+                    LIMIT 1
+                    FOR UPDATE
+                """, (chat_id,))
+                latest = c.fetchone()
+                if not latest:
+                    continue
+                c.execute("""
+                    UPDATE group_message_cleanup
+                    SET kind = 'message', status = 'pending', delete_at = CURRENT_TIMESTAMP,
+                        claimed_at = NULL, claim_token = NULL, last_error = NULL
+                    WHERE chat_id = %s AND kind = 'anchor'
+                      AND status IN ('pending', 'deleting', 'protected')
+                      AND id <> %s
+                """, (chat_id, latest['id']))
+                c.execute("""
+                    UPDATE group_message_cleanup
+                    SET kind = 'anchor', status = 'protected',
+                        claimed_at = NULL, claim_token = NULL, last_error = NULL
+                    WHERE id = %s AND kind = 'anchor'
+                      AND status IN ('pending', 'deleting', 'protected')
+                """, (latest['id'],))
+            conn.commit()
+    return True
 
 
 def claim_due_group_deletions(limit=25):
-    """حجز دفعة مستحقة من الطابور (آمنة لأكثر من عامل عبر SKIP LOCKED)."""
+    """حجز دفعة مستحقة مع lease وملكية فريدة لكل صف."""
     query = """
         WITH due AS (
             SELECT id FROM group_message_cleanup
-            WHERE status = 'pending' AND delete_at <= CURRENT_TIMESTAMP
+            WHERE status = 'pending' AND kind <> 'anchor'
+              AND delete_at <= CURRENT_TIMESTAMP
             ORDER BY delete_at
             LIMIT %s
             FOR UPDATE SKIP LOCKED
         )
         UPDATE group_message_cleanup AS g
-        SET status = 'deleting'
+        SET status = 'deleting', claimed_at = CURRENT_TIMESTAMP,
+            claim_token = md5(random()::text || clock_timestamp()::text || g.id::text)
         FROM due
         WHERE g.id = due.id
         RETURNING g.*
     """
-    return execute_query_strict(query, (limit,), fetch="all", commit=True) or []
-
-
-def finish_group_deletion(row_id, status='done', error=None):
-    """إنهاء صف: done / skipped، مع سبب مختصر عند التخطي."""
     return execute_query_strict(
-        "UPDATE group_message_cleanup SET status = %s, last_error = %s WHERE id = %s",
-        (status, (error or "")[:300], row_id), commit=True)
+        query, (limit,), fetch="all", commit=True) or []
 
 
-def retry_group_deletion(row_id, retry_after_seconds, error=None):
-    """إعادة الصف للطابور بعد تأخير (429 أو خطأ مؤقت)، مع حد للمحاولات."""
+def finish_group_deletion(row_id, status='done', error=None, claim_token=None):
+    """إنهاء صف مع التحقق من ملكية الحجز."""
+    return execute_query_strict(
+        "UPDATE group_message_cleanup SET status = %s, last_error = %s, "
+        "claimed_at = NULL, claim_token = NULL WHERE id = %s "
+        "AND (%s IS NULL OR claim_token = %s)",
+        (status, (error or "")[:300], row_id, claim_token, claim_token), commit=True)
+
+
+def retry_group_deletion(row_id, retry_after_seconds, error=None, claim_token=None):
+    """إعادة الصف للطابور مع التحقق من ملكية الحجز."""
     return execute_query_strict(
         "UPDATE group_message_cleanup SET status = 'pending', attempts = attempts + 1, "
-        "delete_at = CURRENT_TIMESTAMP + INTERVAL %s, last_error = %s WHERE id = %s",
-        (f"{max(1, int(retry_after_seconds))} seconds", (error or "")[:300], row_id),
-        commit=True)
+        "delete_at = CURRENT_TIMESTAMP + INTERVAL %s, last_error = %s, "
+        "claimed_at = NULL, claim_token = NULL WHERE id = %s "
+        "AND (%s IS NULL OR claim_token = %s)",
+        (f"{max(1, int(retry_after_seconds))} seconds", (error or "")[:300], row_id,
+         claim_token, claim_token), commit=True)
 
 
-def requeue_stale_group_deletions():
-    """إرجاع الصفوف التي كانت قيد الحذف عند توقف العملية إلى الطابور."""
+def requeue_stale_group_deletions(lease_seconds=300):
+    """إرجاع الصفوف التي تجاوزت مدة الحجز إلى الطابور دون تكرار فوري."""
     return execute_query_strict(
-        "UPDATE group_message_cleanup SET status = 'pending' WHERE status = 'deleting'",
-        commit=True)
+        "UPDATE group_message_cleanup SET status = 'pending', claimed_at = NULL, "
+        "claim_token = NULL WHERE status = 'deleting' AND "
+        "(claimed_at IS NULL OR claimed_at < CURRENT_TIMESTAMP - INTERVAL %s)",
+        (f"{max(1, int(lease_seconds))} seconds",), commit=True)
 
 
 def cancel_pending_group_deletions():
-    """إلغاء كل المواعيد المعلّقة (عند إيقاف الميزة من لوحة الأدمن)."""
+    """إلغاء المواعيد المعلّقة مع إبقاء المراسي المحمية."""
     return execute_query_strict(
         "UPDATE group_message_cleanup SET status = 'cancelled' "
-        "WHERE status IN ('pending', 'deleting')", commit=True)
+        "WHERE status IN ('pending', 'deleting') AND kind <> 'anchor'", commit=True)
 
 
 def purge_finished_group_deletions(days=7):
-    """تنظيف الصفوف المنتهية الأقدم من ``days`` كي يبقى الطابور صغيراً."""
+    """تنظيف الصفوف المنتهية غير المحمية كي يبقى الطابور صغيراً."""
     return execute_query_strict(
         "DELETE FROM group_message_cleanup "
-        "WHERE status IN ('done', 'skipped', 'cancelled') "
+        "WHERE status IN ('done', 'skipped', 'cancelled') AND kind <> 'anchor' "
         "AND created_at < CURRENT_TIMESTAMP - INTERVAL %s",
         (f"{int(days)} days",), commit=True)

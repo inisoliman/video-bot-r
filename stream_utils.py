@@ -20,14 +20,28 @@ def _urlsafe_b64decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + padding)
 
 
+class StreamTokenConfigError(RuntimeError):
+    """لا مفتاح توقيع مُعدّ: التوقيع/التحقق يفشل مغلقاً بدل استخدام مفتاح عام ثابت."""
+
+
 def _get_signing_secret() -> str:
+    """مفتاح التوقيع المُعدّ فعلياً، أو رفع خطأ واضح (فشل مغلق) عند غيابه.
+
+    الترتيب: ``LINK_SIGNING_SECRET`` ثم ``config.BOT_TOKEN`` (السلوك القائم للمفتاح
+    المُعدّ اضطرارياً يبقى كما هو). لا قيمة افتراضية ثابتة مطلقاً: توقيع/فحص الرموز
+    بمفتاح معروف للعامة كان يسمح بتزوير رمز لأي ``video_id``.
+    """
     secret = os.environ.get("LINK_SIGNING_SECRET")
     if secret:
         return secret
-    if getattr(config, "BOT_TOKEN", None):
-        return config.BOT_TOKEN
-    logger.warning("LINK_SIGNING_SECRET not set, falling back to BOT_TOKEN for token signing.")
-    return "default-link-secret"
+    bot_token = getattr(config, "BOT_TOKEN", None)
+    if bot_token:
+        logger.warning("LINK_SIGNING_SECRET not set, falling back to BOT_TOKEN for token signing.")
+        return bot_token
+    raise StreamTokenConfigError(
+        "No stream-token signing secret configured: set LINK_SIGNING_SECRET "
+        "(preferred) or BOT_TOKEN. Refusing to sign or verify stream tokens."
+    )
 
 
 def _sign_payload(payload: bytes) -> str:
@@ -37,20 +51,30 @@ def _sign_payload(payload: bytes) -> str:
 
 
 def encode_stream_token(video_id: int) -> str:
+    """يوقّع رمزاً بلمحة ``<payload>.<signature>``.
+
+    يرفع ``StreamTokenConfigError`` إذا لم يكن أي مفتاح مُعدّاً (لا توقيع بمفتاح عام).
+    """
     payload = json.dumps({"video_id": int(video_id)}, separators=(",", ":"), sort_keys=True).encode("utf-8")
     token_payload = _urlsafe_b64encode(payload)
     token_signature = _sign_payload(payload)
     return f"{token_payload}.{token_signature}"
 
 
-def decode_stream_token(token: str) -> Dict[str, Any]:
+def decode_stream_token(token: str) -> Optional[Dict[str, Any]]:
+    """يتحقق من رمز البث ويعيد حمولته، أو ``None`` إذا تعذّر التحقق (بلا مفتاح مُعدّ)."""
     try:
         payload_b64, signature = token.split(".")
     except ValueError:
         raise ValueError("Invalid stream token format")
 
     payload_bytes = _urlsafe_b64decode(payload_b64)
-    expected_signature = _sign_payload(payload_bytes)
+    try:
+        expected_signature = _sign_payload(payload_bytes)
+    except StreamTokenConfigError:
+        # بلا مفتاح مُعدّ لا يمكن التحقق: نرفض الرمز بإرجاع None (فشل مغلق).
+        logger.error("Stream token verification refused: no signing secret configured.")
+        return None
 
     if not hmac.compare_digest(signature, expected_signature):
         raise ValueError("Invalid stream token signature")

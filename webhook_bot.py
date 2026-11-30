@@ -128,15 +128,13 @@ except ValueError as e:
 app = Flask(__name__)
 # GroupCleanupBot يسجّل كل رسالة يرسلها البوت إلى الجروبات في طابور حذف دائم
 # (group_message_cleanup)، فلا تضيع المواعيد عند إعادة التشغيل ولا تلمس رسائل الأعضاء.
-from group_cleanup import GroupCleanup, GroupCleanupBot, set_anchor_sender, set_enabled_checker, start_group_cleanup
+from group_cleanup import GroupCleanup, GroupCleanupBot, set_enabled_checker, start_group_cleanup
 bot = GroupCleanupBot(BOT_TOKEN, parse_mode='HTML')
 bot.cleanup = GroupCleanup(bot)
-# مرساة لوحة الرد: العامل يعيد إرسال رسالة الترحيب (بالأزرار) قبل حذف القديمة.
-# مفتاح الإيقاف يُقرأ من إعدادات الأدمن نفسها، فلا يوجد مساران مختلفان.
-from handlers.user_handlers import resend_group_welcome
-from handlers.group_settings import group_menu_autodelete_enabled
-set_anchor_sender(resend_group_welcome)
-set_enabled_checker(group_menu_autodelete_enabled)
+# رسالة الترحيب تحمل لوحةReply وتبقى مرساة محمية لكل مجموعة. العامل ينظّف
+# بقية رسائل البوت فقط ولا يعيد إرسال ترحيب دورياً.
+from handlers.group_settings import group_menu_autodelete_state
+set_enabled_checker(group_menu_autodelete_state)
 # حارس مؤازرة واحد (انظر init_bot): يمنع تسجيل المعالجات/بدء العمال مرتين
 # إذا استُدعيت التهيئة من __main__ ثم من hook في gunicorn داخل نفس العملية.
 _BOT_INIT_DONE = False
@@ -285,11 +283,27 @@ def ready():
 if limiter:
     limiter.exempt(ready)
 
+def _ready_state():
+    """حالة الجهوزية المعلنة (``ready`` فقط تعني أن العامل يخدم فعلاً)."""
+    return app.config.get("READY_STATE") or "initializing"
+
 @app.route(f"/bot{BOT_TOKEN}", methods=["POST"])
 @_limited(WEBHOOK_RATE_LIMIT)
 def webhook():
     # الحد العام القديم (50/hour) أُزيل لأنه كان يخنق حركة تيليجرام الشرعية.
     # تبقى حماية لكل IP على مسار الـ webhook فقط، والمسارات الأخرى بلا حد عام.
+    #
+    # بوابة الجهوزية أولاً (قبل فحص السر وقبل قراءة الجسم): العامل الذي لم يكمل
+    # init_bot (فشل المخطط/تسجيل المعالجات، أو لم يُهيَّأ بعد) لا يملك معالجات
+    # مسجّلة، فكان يرد ok:True ويسقط التحديث بلا تنفيذ. 503 يجعل تيليجرام يعيد
+    # المحاولة، ولا نقرأ حالة ولا نستدعي تيليجرام هنا إطلاقاً.
+    readiness = _ready_state()
+    if readiness != "ready":
+        logger.warning(
+            "Webhook update rejected: bot is not ready (state=%s) from %s",
+            readiness, request.remote_addr,
+        )
+        return jsonify({"status": "not_ready", "state": readiness}), 503
     try:
         # 🔐 التحقق الإلزامي من WEBHOOK_SECRET عند تعيينه بشكل مخصص
         # Telegram يرسل دائماً secret_token في الـ header إذا تم تكوينه عبر setWebhook
@@ -577,10 +591,10 @@ def admin_update_thumbnails():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Admin update thumbnails error: {e}", exc_info=True)
+        logger.error("Admin update thumbnails error: %s", type(e).__name__)
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": "server_error"
         }), 500
 
 @app.route("/admin/extract_channel_thumbnails", methods=["GET", "POST"])
@@ -734,10 +748,10 @@ def admin_extract_channel_thumbnails():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Admin extract channel thumbnails error: {e}", exc_info=True)
+        logger.error("Admin extract channel thumbnails error: %s", type(e).__name__)
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": "server_error"
         }), 500
 
 @app.route('/admin/fix_videos_professional', methods=['GET'])
@@ -860,8 +874,8 @@ def admin_fix_videos_professional():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Admin fix videos error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Admin fix videos error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
 @app.route("/admin/optimize_db", methods=["GET", "POST"])
 @management_route
 def admin_optimize_db():
@@ -938,32 +952,25 @@ def admin_optimize_db():
         })
 
     except Exception as e:
-        logger.error(f"Admin optimize db error: {e}", exc_info=True)
+        logger.error("Admin optimize db error: %s", type(e).__name__)
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": "server_error"
         }), 500
 
 @app.route("/admin/migrate_database", methods=["GET", "POST"])
 @management_route
 def admin_migrate_database():
-    """
-    ترحيل قاعدة البيانات عبر الويب: ترحيل البيانات من الجداول القديمة وحذفها.
-    الاستخدام: https://your-bot.onrender.com/admin/migrate_database?admin_id=YOUR_ID
-    """
+    """Retire the unsafe legacy migration endpoint without changing the database."""
     try:
-        import threading
-        import psycopg2
-        from psycopg2.extras import DictCursor
-        
         admin_id = request.args.get('admin_id') or request.form.get('admin_id')
-        
+
         if not admin_id:
             return jsonify({
                 "status": "error",
                 "message": "Missing admin_id parameter. Usage: /admin/migrate_database?admin_id=YOUR_ID"
             }), 400
-        
+
         try:
             admin_id = int(admin_id)
         except ValueError:
@@ -971,171 +978,28 @@ def admin_migrate_database():
                 "status": "error",
                 "message": "Invalid admin_id"
             }), 400
-        
+
         if admin_id not in ADMIN_IDS:
             return jsonify({
                 "status": "error",
                 "message": "Unauthorized"
             }), 403
-        
-        # خريطة الجداول القديمة -> الجديدة
-        TABLE_MAPPINGS = {
-            'videoarchive': 'video_archive',
-            'botusers': 'bot_users',
-            'userfavorites': 'user_favorites',
-            'userhistory': 'user_history',
-            'videoratings': 'video_ratings',
-            'userstates': 'user_states',
-            'botsettings': 'bot_settings',
-            'requiredchannels': 'required_channels'
-        }
-        
-        def table_exists(cursor, table_name):
-            cursor.execute("""
-                SELECT EXISTS (
-                    SELECT FROM information_schema.tables 
-                    WHERE table_schema = 'public' AND table_name = %s
-                )
-            """, (table_name,))
-            return cursor.fetchone()[0]
-        
-        def get_table_count(cursor, table_name):
-            try:
-                cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
-                return cursor.fetchone()[0]
-            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-                return 0
-        
-        def migrate_background():
-            """تنفيذ الترحيل في الخلفية"""
-            try:
-                from urllib.parse import urlparse
-                
-                result = urlparse(DATABASE_URL)
-                db_config = {
-                    'user': result.username,
-                    'password': result.password,
-                    'host': result.hostname,
-                    'port': result.port,
-                    'dbname': result.path[1:]
-                }
-                
-                conn = psycopg2.connect(**db_config)
-                cursor = conn.cursor(cursor_factory=DictCursor)
-                
-                bot.send_message(
-                    admin_id,
-                    "🔄 <b>بدء عملية ترحيل قاعدة البيانات</b>...\n"
-                    "سيتم تحليل الجداول وترحيل البيانات.",
-                    parse_mode="HTML"
-                )
-                
-                # تحليل الجداول
-                analysis_text = "📊 <b>تحليل الجداول:</b>\n\n"
-                tables_to_drop = []
-                
-                for old_table, new_table in TABLE_MAPPINGS.items():
-                    old_exists = table_exists(cursor, old_table)
-                    new_exists = table_exists(cursor, new_table)
-                    
-                    old_count = get_table_count(cursor, old_table) if old_exists else 0
-                    new_count = get_table_count(cursor, new_table) if new_exists else 0
-                    
-                    # 📊 أسماء الجداول ثابتة معروفة: نعرضها ككود محاط بوسوم ثابتة
-                    if old_exists:
-                        tables_to_drop.append(old_table)
-                        status = "⚠️" if old_count > 0 else "🔵"
-                        analysis_text += (f"{status} <code>{old_table}</code> "
-                                          f"({html_escape(str(old_count))}) → "
-                                          f"<code>{new_table}</code> "
-                                          f"({html_escape(str(new_count))})\n")
-                    else:
-                        analysis_text += f"✅ <code>{old_table}</code> (غير موجود)\n"
-                
-                bot.send_message(admin_id, analysis_text, parse_mode="HTML")
-                
-                if not tables_to_drop:
-                    bot.send_message(
-                        admin_id,
-                        "✅ <b>قاعدة البيانات نظيفة!</b>\n"
-                        "لا توجد جداول قديمة للحذف.",
-                        parse_mode="HTML"
-                    )
-                    cursor.close()
-                    conn.close()
-                    return
-                
-                # حذف الجداول القديمة
-                deleted_count = 0
-                for table in tables_to_drop:
-                    try:
-                        cursor.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
-                        deleted_count += 1
-                        logger.info(f"✅ Dropped table: {table}")
-                    except Exception as e:
-                        logger.error(f"Error dropping {table}: {e}")
-                
-                conn.commit()
-                
-                # تنظيف sequences
-                old_sequences = [
-                    'videoarchive_id_seq',
-                    'userfavorites_id_seq',
-                    'userhistory_id_seq',
-                    'videoratings_id_seq',
-                    'requiredchannels_id_seq'
-                ]
-                
-                for seq in old_sequences:
-                    try:
-                        cursor.execute(f"DROP SEQUENCE IF EXISTS {seq} CASCADE")
-                    except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-                        pass
-                
-                conn.commit()
-                
-                # النتيجة النهائية
-                bot.send_message(
-                    admin_id,
-                    f"✅ <b>اكتمل الترحيل بنجاح!</b>\n\n"
-                    f"🗑️ تم حذف {html_escape(str(deleted_count))} جدول قديم\n"
-                    f"🧹 تم تنظيف الـ sequences",
-                    parse_mode="HTML"
-                )
-                
-                cursor.close()
-                conn.close()
-                logger.info("🎉 Database migration completed!")
-                
-            except Exception as e:
-                logger.error(f"Migration error: {e}", exc_info=True)
-                try:
-                    bot.send_message(
-                        admin_id,
-                        f"❌ حدث خطأ أثناء الترحيل:\n<code>{html_escape(str(e))}</code>",
-                        parse_mode="HTML"
-                    )
-                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-                    pass
-        
-        # تشغيل في thread منفصل
-        thread = threading.Thread(target=migrate_background, daemon=True)
-        thread.start()
-        
+
         return jsonify({
-            "status": "success",
-            "message": "Database migration started. You will receive a Telegram message with results."
-        })
-        
+            "status": "error",
+            "code": "migration_disabled",
+            "message": "تم تعطيل الترحيل عبر الويب. لم يتم نقل أو حذف أي بيانات. يلزم نسخة احتياطية وترحيل يدوي غير متصل ومراجعة قبل تطبيق أي ترقية."
+        }), 410
+
     except HTTPException:
-        # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
         logger.error(f"Admin migrate database error: {e}", exc_info=True)
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": "server_error"
         }), 500
+
 @app.route("/webhook_info", methods=["GET"])
 @management_route
 def webhook_info():
@@ -1367,11 +1231,40 @@ def admin_diagnose_file_ids():
     except ApiTelegramException as e:
         # 429 رسمي: انتظار retry_after المعلن قبل تقرير الخطأ (لا إعادة محاولة)
         rate_limit.sleep_after_429(e, time.sleep)
-        logger.error(f"Diagnosis error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Diagnosis Telegram error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
     except Exception as e:
-        logger.error(f"Diagnosis error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Diagnosis error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
+
+# --- اتصال قاعدة مباشر لمسارات الإدارة الخام -------------------------------
+# بعض مسارات الإدارة/مهامها الخلفية تفتح اتصالاً خاماً (psycopg2.connect) بدل
+# التجمع لأنها تحتاج جلسة طويلة أو مصدر إعداد مختلفاً. لا نبدّل ذلك بالتجمع هنا
+# (سلوك الجلسة والالتزام الصريح يبقيان كما هما)؛ نضمن فقط الإغلاق دائماً: كل
+# نطاق يفتح الاتصال عبر ``_open_direct_db`` ويغلقه في ``finally`` بـ
+# ``_close_direct_db`` حتى عند الاستثناء، فلا يتسرّب مؤشر/اتصال.
+def _open_direct_db(**connect_kwargs):
+    """اتصال PostgreSQL خام (خارج التجمع)؛ بلا وسائط يستخدم DATABASE_URL."""
+    import psycopg2
+    if connect_kwargs:
+        return psycopg2.connect(**connect_kwargs)
+    return psycopg2.connect(DATABASE_URL)
+
+
+def _close_direct_db(cursor, conn):
+    """إغلاق المؤشر ثم الاتصال بغض النظر عن نجاح الإغلاق الأول (بلا commit/rollback).
+
+    المسارات تبقى حرة في الإغلاق المبكر بعد نجاح العمل (قبل إرسال تقرير مثلاً)؛
+    هنا يُتجاهل ما أُغلق بالفعل بدل محاولة إغلاق ثانية، ويُغلق المتبقي دائماً.
+    """
+    for label, resource in (("cursor", cursor), ("connection", conn)):
+        if resource is None or getattr(resource, "closed", False):
+            continue
+        try:
+            resource.close()
+        except Exception as exc:  # noqa: BLE001 - الإغلاق لا يُسقط الطلب
+            logger.warning("Closing an admin DB %s failed: %s", label, type(exc).__name__)
+
 
 @app.route("/admin/db_stats", methods=["GET"])
 @management_route
@@ -1379,8 +1272,9 @@ def admin_db_stats():
     """
     إحصائيات شاملة لقاعدة البيانات - لفحص حالة الفيديوهات
     """
+    conn = None
+    cursor = None
     try:
-        import psycopg2
         from psycopg2.extras import DictCursor
         
         admin_id = request.args.get('admin_id')
@@ -1392,7 +1286,7 @@ def admin_db_stats():
         if admin_id not in ADMIN_IDS:
             return jsonify({"status": "error", "message": "Unauthorized"}), 403
         
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = _open_direct_db()
         cursor = conn.cursor(cursor_factory=DictCursor)
         
         # إحصائيات مختلفة
@@ -1462,8 +1356,11 @@ def admin_db_stats():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"DB stats error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        # النوع فقط في السجل، ورسالة عامة للعميل: وصف خطأ القاعدة قد يحمل مضيفاً/مستخدمًا
+        logger.error("DB stats error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
+    finally:
+        _close_direct_db(cursor, conn)
 
 @app.route("/admin/fix_content_types", methods=["GET", "POST"])
 @management_route
@@ -1474,7 +1371,6 @@ def admin_fix_content_types():
     """
     try:
         import threading
-        import psycopg2
         
         admin_id = request.args.get('admin_id')
         limit = int(request.args.get('limit', 10000))
@@ -1489,8 +1385,9 @@ def admin_fix_content_types():
 
         def fix_task(admin_id, limit, query_text):
             conn = None
+            cursor = None
             try:
-                conn = psycopg2.connect(DATABASE_URL)
+                conn = _open_direct_db()
                 cursor = conn.cursor()
                 
                 if query_text:
@@ -1606,9 +1503,11 @@ def admin_fix_content_types():
                 bot.send_message(admin_id, report, parse_mode="HTML")
                 
             except Exception as e:
-                logger.error(f"Fix task error: {e}", exc_info=True)
-                bot.send_message(admin_id, f"❌ حدث خطأ أثناء الفحص: {e}")
-                if conn: conn.close()
+                logger.error("Fix task error: %s", type(e).__name__)
+                bot.send_message(admin_id, f"❌ حدث خطأ أثناء الفحص: {type(e).__name__}")
+            finally:
+                # الإغلاق مضمون حتى مع الاستثناء داخل الحلقة (لا مؤشر/اتصال معلّق)
+                _close_direct_db(cursor, conn)
         
         # تشغيل في الخلفية
         thread = threading.Thread(target=fix_task, args=(admin_id, limit, query_text))
@@ -1624,8 +1523,8 @@ def admin_fix_content_types():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Endpoint error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Endpoint error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
 
 @app.route("/admin/test_search", methods=["GET"])
 @management_route
@@ -1633,8 +1532,9 @@ def admin_test_search():
     """
     فحص البحث - يظهر ماذا يحدث عند البحث عن كلمة معينة
     """
+    conn = None
+    cursor = None
     try:
-        import psycopg2
         from psycopg2.extras import DictCursor
         
         admin_id = request.args.get('admin_id')
@@ -1650,7 +1550,7 @@ def admin_test_search():
         if admin_id not in ADMIN_IDS:
             return jsonify({"status": "error", "message": "Unauthorized"}), 403
         
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = _open_direct_db()
         cursor = conn.cursor(cursor_factory=DictCursor)
         
         search_pattern = f"%{query}%"
@@ -1723,8 +1623,10 @@ def admin_test_search():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Test search error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Test search error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
+    finally:
+        _close_direct_db(cursor, conn)
 
 @app.route("/admin/debug_search", methods=["GET"])
 @management_route
@@ -1732,8 +1634,9 @@ def admin_debug_search():
     """
     فحص تفصيلي للبحث - يُقارن بين البحث البسيط والمعقد
     """
+    conn = None
+    cursor = None
     try:
-        import psycopg2
         from psycopg2.extras import DictCursor
         
         admin_id = request.args.get('admin_id')
@@ -1749,7 +1652,7 @@ def admin_debug_search():
         if admin_id not in ADMIN_IDS:
             return jsonify({"status": "error", "message": "Unauthorized"}), 403
         
-        conn = psycopg2.connect(DATABASE_URL)
+        conn = _open_direct_db()
         cursor = conn.cursor(cursor_factory=DictCursor)
         
         search_pattern = f"%{query}%"
@@ -1852,8 +1755,10 @@ def admin_debug_search():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Debug search error: {e}", exc_info=True)
-        return jsonify({"status": "error", "message": str(e)}), 500
+        logger.error("Debug search error: %s", type(e).__name__)
+        return jsonify({"status": "error", "message": "server_error"}), 500
+    finally:
+        _close_direct_db(cursor, conn)
 
 @app.route("/admin/force_refresh_all_file_ids", methods=["GET", "POST"])
 @management_route
@@ -1864,7 +1769,6 @@ def admin_force_refresh_all_file_ids():
     """
     try:
         import threading
-        import psycopg2
         from psycopg2.extras import DictCursor
         
         admin_id = request.args.get('admin_id') or request.form.get('admin_id')
@@ -1891,6 +1795,8 @@ def admin_force_refresh_all_file_ids():
             }), 403
         
         def refresh_background():
+            conn = None
+            cursor = None
             try:
                 from urllib.parse import urlparse
                 
@@ -1903,7 +1809,7 @@ def admin_force_refresh_all_file_ids():
                     'dbname': result.path[1:]
                 }
                 
-                conn = psycopg2.connect(**db_config)
+                conn = _open_direct_db(**db_config)
                 cursor = conn.cursor(cursor_factory=DictCursor)
                 
                 bot.send_message(
@@ -1927,8 +1833,7 @@ def admin_force_refresh_all_file_ids():
                 
                 if not videos:
                     bot.send_message(admin_id, "✅ لا توجد فيديوهات!")
-                    cursor.close()
-                    conn.close()
+                    # الإغلاق في finally (لا إغلاق مزدوج هنا)
                     return
                 
                 total_updated = 0
@@ -2027,21 +1932,21 @@ def admin_force_refresh_all_file_ids():
                 except Exception as cache_err:
                     logger.warning(f"Could not clear search cache: {cache_err}")
                 
-                cursor.close()
-                conn.close()
-                
             except Exception as e:
                 # 429 رسمي في المسار العام: انتظار retry_after قبل تقرير الخطأ
                 rate_limit.sleep_after_429(e, time.sleep)
-                logger.error(f"Refresh error: {e}", exc_info=True)
+                logger.error("Refresh error: %s", type(e).__name__)
                 try:
                     bot.send_message(
                         admin_id,
-                        f"❌ حدث خطأ:\n<code>{html_escape(str(e))}</code>",
+                        f"❌ حدث خطأ:\n<code>{html_escape(type(e).__name__)}</code>",
                         parse_mode="HTML"
                     )
                 except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                     pass
+            finally:
+                # الإغلاق مضمون حتى مع الاستثناء أو الخروج المبكر (لا اتصال معلّق)
+                _close_direct_db(cursor, conn)
         
         thread = threading.Thread(target=refresh_background, daemon=True)
         thread.start()
@@ -2055,10 +1960,10 @@ def admin_force_refresh_all_file_ids():
         # 400/403/404/429 تحتفظ بحالتها الأصلية بدل تحويلها إلى 500
         raise
     except Exception as e:
-        logger.error(f"Admin force refresh error: {e}", exc_info=True)
+        logger.error("Admin force refresh error: %s", type(e).__name__)
         return jsonify({
             "status": "error",
-            "message": str(e)
+            "message": "server_error"
         }), 500
 
 

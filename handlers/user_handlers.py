@@ -186,34 +186,12 @@ def build_group_library_markup():
 
 
 def group_welcome_text(bot_username):
-    """نص ترحيب الجروب الموحّد: يستخدمه /start وعامل استبدال رسالة الترحيب."""
+    """نص ترحيب الجروب الموحّد الذي يرسله /start."""
     return (
         "🎬 <b>مكتبة الفيديوهات</b>\n\n"
         f"🔍 البحث: اكتب <b>@{html_escape(bot_username) or 'اسم البوت'}</b> ثم كلمة البحث\n"
         "📱 المكتبة: أرسل /library هنا\n\n"
         "⬇️ استخدم الأزرار أدناه، أو ابدأ البوت في الخاص للمكتبة المصغّرة."
-    )
-
-
-def resend_group_welcome(bot, chat_id):
-    """إعادة إرسال رسالة الترحيب بلوحة الرد في جروب.
-
-    يستدعيها عامل الحذف الدائم قبل حذف الرسالة القديمة، فلا تختفي أزرار
-    الرد لحظة واحدة. تعيد كائن الرسالة الجديدة أو None عند الفشل.
-    """
-    try:
-        bot_info = bot.get_me()
-    except Exception as error:  # noqa: BLE001 - نرسل نصاً عاماً بلا اسم
-        logger.warning(
-            f"get_me failed for group welcome resend: {type(error).__name__}")
-        bot_info = None
-    uname = str(getattr(bot_info, "username", "") or "")
-    return bot.send_message(
-        chat_id,
-        group_welcome_text(uname),
-        parse_mode="HTML",
-        reply_markup=main_menu(uname, chat_type="group"),
-        disable_notification=True,
     )
 
 
@@ -331,10 +309,9 @@ def register(bot, channel_id, admin_ids):
         لوحة الرد (main_menu) ترسل للجروب بدون زر web_app، وكل إرسال مستقل حتى لا
         يوقف فشلُ الأول الثاني.
 
-        بعد ساعة تُحذف رسالة الزر الخاص ورسالة الترحيب القديمة، ثم تُعاد
-        رسالة الترحيب بلوحة الرد: في الجروبات تختفي لوحة الرد بعد حذف رسائل البوت
-        حتى لو بقيت رسالة الترحيب، فإعادة الإرسال بعد الحذف تُبقي الأزرار ظاهرة.
-        الحذف التلقائي خيار أدمن (افتراضياً مفعّل) ويُقرأ من bot_settings.
+        رسالة الترحيب تحمل لوحة الرد وتبقى مرساة محمية لكل مجموعة؛ لا يعيد
+        عامل التنظيف إرسالها دورياً. الحذف التلقائي لبقية رسائل البوت خيار
+        أدمن (افتراضياً مفعّل) ويُقرأ من bot_settings.
         """
         chat = getattr(message, "chat", None)
         chat_type = str(getattr(chat, "type", "group") or "group")
@@ -348,18 +325,18 @@ def register(bot, channel_id, admin_ids):
         group_username = str(getattr(chat, "username", "") or "")
         title = html_escape(str(getattr(chat, "title", "") or "المحادثة الخاصة"))
         welcome_text = group_welcome_text(uname)
-        # رسالة الترحيب تحمل لوحة الرد؛ تُحذف وتُعاد بعد ساعة مع بقية الرسائل
+        # رسالة الترحيب تحمل لوحة الرد وتبقى محمية لكل مجموعة.
         welcome_msg = safe_reply(message, welcome_text, parse_mode="HTML",
                                  reply_markup=main_menu(uname, chat_type=chat_type))
-        # رسالة الزر الخاص تُحذف بعد ساعة مع رسالة الترحيب القديمة
+        # رسالة الزر الخاص تدخل التنظيف العادي بعد المدة نفسها.
         markup = private_start_markup(uname, group_username, message)
         private_btn_msg = None
         if markup is not None:
             private_btn_msg = safe_reply(message, f"▶️ اضغط الزر أدناه للانتقال إلى الخاص مع {title}:",
                        reply_markup=markup)
-        # رسالة الترحيب هي «المرساة»: عامل الحذف يستبدلها (إرسال ثم حذف) كل ساعة
-        # حتى تبقى لوحة الرد ظاهرة دائماً. بقية رسائل البوت تُسجَّل تلقائياً عند
-        # الإرسال (GroupCleanupBot)، فلم تعد هناك خيوط نوم تضيع عند إعادة التشغيل.
+        # رسالة الترحيب هي «المرساة»: تبقى محمية لكل مجموعة، بينما تُحذف بقية
+        # رسائل البوت تلقائياً عند الإرسال (GroupCleanupBot). لا يرسل العامل
+        # ترحيباً جديداً بلا تفاعل.
         if chat_id and welcome_msg and group_menu_autodelete_enabled():
             cleanup = getattr(bot, "cleanup", None)
             if cleanup is not None and hasattr(cleanup, "mark_anchor"):
@@ -387,11 +364,23 @@ def register(bot, channel_id, admin_ids):
         # التحقق من الاشتراك في القنوات المطلوبة
         try:
             is_subscribed, unsub_channels = check_subscription(bot, user_id)
-        except Exception as error:  # noqa: BLE001 - الترحيب أهم من فحص الاشتراك
-            logger.warning(f"Subscription check failed for {user_id}: {type(error).__name__}")
-            is_subscribed, unsub_channels = True, []
+        except Exception as error:  # noqa: BLE001 - أي فشل تحقق = رفض (fail closed)
+            logger.warning(f"Subscription check failed: {type(error).__name__}")
+            is_subscribed, unsub_channels = False, []
 
         if not is_subscribed:
+            if not unsub_channels:
+                # تعذّر التحقق (قاعدة/تيليجرام) لا «لا قنوات»: لا نُدّعي قنوات
+                # ناقصة ولا نعرض أزراراً وهمية، بل إعادة محاولة صريحة.
+                retry_markup = InlineKeyboardMarkup(row_width=1)
+                retry_markup.add(inline_button("🔄 تحقق من الاشتراك الآن", STYLE_SUCCESS,
+                                               callback_data="check_subscription"))
+                safe_reply(
+                    message,
+                    "⚠️ تعذّر التحقق من اشتراكك في القنوات المطلوبة الآن.\n\n"
+                    "حاول مرة أخرى بعد قليل بالضغط على الزر أدناه.",
+                    reply_markup=retry_markup)
+                return
             markup = InlineKeyboardMarkup(row_width=1)
             for channel in unsub_channels:
                 try:
@@ -531,7 +520,15 @@ def register(bot, channel_id, admin_ids):
 
     @bot.message_handler(func=lambda message: message.text and message.text.startswith("🔍 بحث"))
     def handle_search_button(message):
-        # [تعديل] إبقاء الحالة لـ "البحث" فقط في حال عدم إرسال كلمة مباشرة
+        # [تعديل] إبقاء الحالة لـ "البحث" فقط في الخاص: حالة الانتظار مخزّنة بمفتاح
+        # المستخدم، فزرّ لوحة الجروب كان يزرعها فتصير أول رسالة خاصة لاحقة بحثاً.
+        # في الجروبات/القنوات نرشد إلى البحث المدعوم (/search أو منشن البوت) بلا حالة.
+        chat_type = str(getattr(getattr(message, "chat", None), "type", "private") or "private")
+        if chat_type in ("group", "supergroup", "channel"):
+            bot.reply_to(message,
+                         "🔎 للبحث في هذه المحادثة أرسل: /search ثم كلمة البحث\n"
+                         "(أو اكتب منشن البوت ثم كلمة البحث مباشرة.)")
+            return
         set_user_waiting_for_input(message.from_user.id, States.WAITING_SEARCH_QUERY)
         bot.reply_to(message, "🔎 <b>البحث عن فيديوهات</b>\n\n✏️ أرسل الآن الكلمة المفتاحية التي تريد البحث عنها:\n\n💡 أو استخدم /cancel للإلغاء")
 
@@ -540,20 +537,39 @@ def register(bot, channel_id, admin_ids):
 
         bot.send_chat_action(message.chat.id, 'typing')
         video = get_random_video()
-        if video:
-            try:
-                video_id = video['id']
-                increment_video_view_count(video_id)
-                add_to_history(message.from_user.id, video_id) # تتبع المشاهدة
-
-                bot.copy_message(message.chat.id, video['chat_id'], video['message_id'])
-                rating_keyboard = create_video_action_keyboard(video_id, message.from_user.id)
-                bot.send_message(message.chat.id, "ما رأيك بهذا الفيديو؟ يمكنك تقييمه:", reply_markup=rating_keyboard)
-            except Exception as e:
-                logger.error(f"Error sending random video {video['id']}: {e}")
-                bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")
-        else:
+        if not video:
             bot.reply_to(message, "لا توجد فيديوهات في قاعدة البيانات حالياً.")
+            return
+        video_id = video['id']
+        # النسخ أولاً: العدّادات/السجل لا تُكتب إلا بعد تأكيد تيليجرام للإرسال.
+        try:
+            sent = bot.copy_message(message.chat.id, video['chat_id'], video['message_id'])
+        except Exception as e:
+            logger.error(f"Error sending random video {video_id}: {type(e).__name__}")
+            bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")
+            return
+        if not sent:
+            # نتيجة غير مؤكدة (None/False): لا إرسال مؤكد ⇒ لا عدّاد ولا سجل
+            logger.error(f"Random video {video_id} was not confirmed by Telegram")
+            bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")
+            return
+
+        # بعد نجاح الإرسال: القياسات «بأفضل جهد» معزولة — فشلها لا يُعلن فشل
+        # الإرسال ولا يدفع لإعادة إرسال الوسائط (النوع فقط في السجل).
+        try:
+            increment_video_view_count(video_id)
+        except Exception as e:  # noqa: BLE001 - القياس لا يُسقط الإرسال الناجح
+            logger.warning(f"Random video view count failed: {type(e).__name__}")
+        try:
+            add_to_history(message.from_user.id, video_id)  # تتبع المشاهدة
+        except Exception as e:  # noqa: BLE001 - القياس لا يُسقط الإرسال الناجح
+            logger.warning(f"Random video history failed: {type(e).__name__}")
+        try:
+            rating_keyboard = create_video_action_keyboard(video_id, message.from_user.id)
+            bot.send_message(message.chat.id, "ما رأيك بهذا الفيديو؟ يمكنك تقييمه:",
+                             reply_markup=rating_keyboard)
+        except Exception as e:  # noqa: BLE001 - أزرار التقييم اختيارية بعد نجاح الإرسال
+            logger.warning(f"Random video rating prompt failed: {type(e).__name__}")
 
     # --- [جديد] دالة مساعدة للبحث المباشر ---
     def handle_private_text_search_direct(message, bot):
@@ -564,7 +580,8 @@ def register(bot, channel_id, admin_ids):
             inline_button("🔎 بحث عادي", STYLE_SUCCESS, callback_data="search_type::normal"),
             inline_button("⚙️ بحث متقدم", STYLE_PRIMARY, callback_data="search_type::advanced")
         )
-        bot.reply_to(message, f"اختر نوع البحث عن \"{query}\":", reply_markup=keyboard)
+        # العرض فقط يُهرَّب (الافتراضي HTML): الاستعلام الخام يبقى مخزّناً للبحث
+        bot.reply_to(message, f"اختر نوع البحث عن \"{html_escape(query)}\":", reply_markup=keyboard)
 
     @bot.message_handler(commands=["search"])
     def handle_search_command(message):
@@ -587,11 +604,13 @@ def register(bot, channel_id, admin_ids):
     def perform_group_search(message, query):
         user_last_search[message.chat.id] = {'query': query}
         videos, total_count = search_videos(query=query, page=0)
+        # العرض فقط يُهرَّب: الاستعلام الخام يُستخدم في البحث ويبقى مخزّناً كما هو
+        display_query = html_escape(query)
         if not videos:
-            bot.reply_to(message, f"لم يتم العثور على نتائج للبحث عن \"{query}\".")
+            bot.reply_to(message, f"لم يتم العثور على نتائج للبحث عن \"{display_query}\".")
             return
         keyboard = create_paginated_keyboard(videos, total_count, 0, "search_all", "all")
-        bot.reply_to(message, f"نتائج البحث عن \"{query}\":", reply_markup=keyboard)
+        bot.reply_to(message, f"نتائج البحث عن \"{display_query}\":", reply_markup=keyboard)
 
     # --- معالجات التعليقات ---
     @bot.message_handler(commands=["my_comments"])

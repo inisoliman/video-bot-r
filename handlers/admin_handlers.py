@@ -17,13 +17,17 @@ from .button_styles import (
 )
 from miniapp import miniapp_url
 
+import db_manager
 from db_manager import (
     add_category, get_all_user_ids, add_required_channel, remove_required_channel,
     get_required_channels, get_subscriber_count, get_bot_stats, get_popular_videos,
     delete_videos_by_ids, get_video_by_id, delete_bot_user,
     delete_category_and_contents, move_videos_from_category, delete_category_by_id,
     get_categories_tree, set_active_category_id, get_child_categories,
-    move_videos_bulk, get_category_by_id, set_default_thumbnail, update_video_thumbnail  # إضافة الدوال الجديدة
+    move_videos_bulk, get_category_by_id, set_default_thumbnail, update_video_thumbnail,  # إضافة الدوال الجديدة
+    # قارئان صارمان يستخدمهما callback_handlers عبر admin_handlers.* (كانا غائبين
+    # عن هذه الوحدة فترمي الفروع AttributeError وتُبلّغ خطأ قاعدة مضللاً)
+    fetch_admin_categories, fetch_document_videos_for_admin
 )
 
 from state_manager import state_handler, clear_user_waiting_state, set_user_waiting_for_input, States
@@ -189,7 +193,7 @@ def build_admin_panel():
     keyboard.add(disabled_button("╭─ 👥 رسائل الجروب ─╮", STYLE_PRIMARY))
     autodelete = group_menu_autodelete_enabled()
     keyboard.add(inline_button(
-        f"🧹 حذف رسائل القائمة بعد ساعة: {'✅ مفعّل' if autodelete else '⏸️ متوقف'}",
+        f"🧹 حذف رسائل القائمة (مع الإبقاء على لوحة الرد): {'✅ مفعّل' if autodelete else '⏸️ متوقف'}",
         STYLE_SUCCESS if autodelete else STYLE_DANGER,
         callback_data="admin::toggle_group_autodelete"), row_width=1)
 
@@ -242,9 +246,20 @@ def toggle_group_menu_autodelete(bot, call):
             call.id, "⚠️ تعذّر حفظ الإعداد في قاعدة البيانات. حاول مجدداً.",
             show_alert=True)
         return False
+    if not enabled:
+        try:
+            db_manager.cancel_pending_group_deletions()
+        except Exception as exc:  # noqa: BLE001 - الإيقاف محفوظ، لكن نُبلغ الفشل
+            logger.warning(
+                "Could not cancel pending group cleanup rows: %s",
+                type(exc).__name__)
+            bot.answer_callback_query(
+                call.id, "⚠️ حُفظ الإيقاف، لكن تعذّر إلغاء المواعيد المعلّقة.",
+                show_alert=True)
+            return False
     bot.answer_callback_query(
         call.id,
-        "✅ سيتم حذف رسائل القائمة بعد ساعة وإعادة لوحة الرد." if enabled
+        "✅ سيتم حذف رسائل القائمة مع الإبقاء على لوحة الرد." if enabled
         else "⏸️ تم إيقاف الحذف التلقائي؛ ستبقى الرسائل ولوحة الرد.")
     try:
         bot.edit_message_reply_markup(

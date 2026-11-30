@@ -19,9 +19,12 @@ from telebot.apihelper import ApiTelegramException
 from telebot.types import InlineKeyboardMarkup
 
 from . import rich_reports
+from .admin_flows import pending_flow_refusal_text
 from .telegram_rate_limit import sleep_after_429
 from db_manager import delete_bot_user
-from state_manager import clear_user_waiting_state, read_state_row, set_user_state
+from state_manager import (
+    clear_user_waiting_state, read_state_row, read_state_row_strict, set_user_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +145,24 @@ def prompt_broadcast(bot, admin_id, admin_ids):
     if has_active_job(admin_id):
         _send(bot, admin_id, "⏳ يوجد بث قيد التنفيذ حالياً. انتظر انتهاءه.")
         return False
-    state = read_state_row(admin_id)
+    # الحارس يقرأ بالقارئ الصارم: فشل القاعدة يُرفع بدل أن يصير «لا حالة»، فلا
+    # يُكتب فوق عملية قائمة بصمت. استقبال رسالة البث لاحقاً يبقى متساهلاً.
+    try:
+        state = read_state_row_strict(admin_id)
+    except Exception as exc:
+        logger.warning("Could not read pending broadcast state for %s: %s",
+                       admin_id, type(exc).__name__)
+        _send(bot, admin_id,
+              "⚠️ تعذّرت قراءة حالتك الحالية (خطأ في قاعدة البيانات)، ولم تبدأ "
+              "العملية كي لا تطمس عملية قائمة. أعد المحاولة أو أرسل /cancel.")
+        return False
     if state and state.get('state') == STATE_BROADCAST:
         _send(bot, admin_id, "📢 يوجد طلب بث مفتوح: أرسل الرسالة أو /cancel.")
+        return False
+    pending_state = state.get('state') if isinstance(state, dict) else None
+    if pending_state:
+        # تدفق آخر معلّق: لا نكتب فوقه بصمت (يُلغى صراحةً بـ /cancel أولاً)
+        _send(bot, admin_id, pending_flow_refusal_text(pending_state))
         return False
     markup = InlineKeyboardMarkup(row_width=1)
     from .button_styles import STYLE_DANGER, inline_button

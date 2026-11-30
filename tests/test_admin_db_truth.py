@@ -464,9 +464,12 @@ class StateCompletionTest(support.OfflineTestCase):
         self.clears = []
         self.store_results = [True]
         self.clear_result = True
-        original = (admin_flows.read_state_row, admin_flows.set_user_state,
-                    admin_flows.clear_user_waiting_state)
+        original = (admin_flows.read_state_row, admin_flows.read_state_row_strict,
+                    admin_flows.set_user_state, admin_flows.clear_user_waiting_state)
         admin_flows.read_state_row = lambda uid: None
+        # حارس البدء يقرأ بالقارئ الصارم: البديل نفسه (لا حالة معلّقة) لكي لا
+        # يصل البدء إلى القاعدة الحقيقية المحجوبة في هذه الاختبارات
+        admin_flows.read_state_row_strict = lambda uid: None
 
         def writer(uid, state, context=None):
             result = self.store_results[min(len(self.writes), len(self.store_results) - 1)]
@@ -482,8 +485,8 @@ class StateCompletionTest(support.OfflineTestCase):
         self.bot = support.FakeBot()
 
     def _restore(self, original):
-        (admin_flows.read_state_row, admin_flows.set_user_state,
-         admin_flows.clear_user_waiting_state) = original
+        (admin_flows.read_state_row, admin_flows.read_state_row_strict,
+         admin_flows.set_user_state, admin_flows.clear_user_waiting_state) = original
 
     def test_prompt_binding_failure_cleans_state_and_reports(self):
         self.store_results = [True, False]

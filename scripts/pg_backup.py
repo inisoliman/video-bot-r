@@ -5,13 +5,17 @@ psycopg2 because this machine has no ``pg_dump`` binary. The dump is read-only a
 the source database and streams rows straight to disk in ``pg_dump``-like format:
 
     -- table summary header
-    ALTER TABLE ... ALTER COLUMN ... SET DEFAULT ...;   -- identity defaults only
     BEGIN;
     TRUNCATE TABLE <table> RESTART IDENTITY;            -- a restore target, see README
     COPY <table> (<columns>) FROM stdin;
-    ...
+    <field><TAB><field><TAB>...                        -- real COPY text, one row/line
     \\.
+    ...
     COMMIT;
+
+Data rows are PostgreSQL COPY **text** format: TAB-separated fields, ``\\N`` for NULL,
+and backslash escapes for backslash/tab/newline/CR (Unicode passes through as UTF-8).
+Table and column identifiers are quoted (only names present in the catalog are dumped).
 
 Usage:
     python scripts/pg_backup.py <output.sql>
@@ -68,15 +72,52 @@ def _connect():
     return conn
 
 
-def _columns(cur, table):
-    if table in TABLE_COLUMNS:
-        return TABLE_COLUMNS[table]
+def _quote_identifier(name):
+    """Quote one catalog identifier exactly like ``psycopg2.sql.Identifier``.
+
+    Names come from the catalog (``information_schema``), not from a whitelist, so they
+    are quoted with embedded double quotes doubled. Empty names and NUL bytes are
+    rejected instead of being emitted as unsafe SQL.
+    """
+    text = str(name)
+    if not text:
+        raise ValueError("empty identifier")
+    if "\x00" in text:
+        raise ValueError("NUL in identifier")
+    return '"' + text.replace('"', '""') + '"'
+
+
+def _column_names(cur, table):
+    """Ordered column names that actually exist on ``table`` (``None`` when absent).
+
+    ``None`` makes the caller skip the table instead of emitting a COPY header that
+    cannot restore. The lookup is parameterized; only the table name is a catalog value.
+    """
     cur.execute(
         "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = 'public' AND table_name = %s ORDER BY ordinal_position",
+        "WHERE table_schema = current_schema() AND table_name = %s "
+        "ORDER BY ordinal_position",
         (table,),
     )
-    return ", ".join(row[0] for row in cur.fetchall())
+    rows = cur.fetchall() or []
+    names = []
+    for row in rows:
+        name = row.get("column_name") if isinstance(row, dict) else row[0]
+        if name:
+            names.append(name)
+    return names or None
+
+
+def _columns(cur, table):
+    """Explicit dump columns, intersected with the catalog so a missing column or a
+    renamed/absent table never produces an invalid COPY header."""
+    existing = _column_names(cur, table)
+    if existing is None:
+        return None
+    if table in TABLE_COLUMNS:
+        wanted = [part.strip() for part in TABLE_COLUMNS[table].split(",") if part.strip()]
+        return [name for name in wanted if name in existing]
+    return existing
 
 
 def _literal(value):
@@ -91,29 +132,83 @@ def _literal(value):
     return text.replace("\n", "\\n").replace("\r", "\\r")
 
 
+def _row_text(row):
+    """One COPY text-format data line (no line terminator): fields joined by TAB."""
+    return "\t".join(_literal(v) for v in row)
+
+
+def _comment_text(name):
+    """One-line label for ``--`` comments (a catalog name may contain newlines)."""
+    return str(name).replace("\r", " ").replace("\n", " ")
+
+
 def _write_table(cur, out, table, data_only):
     columns = _columns(cur, table)
-    cur.execute(f'SELECT count(*) FROM {table}')  # noqa: S608 - table whitelist
-    total = cur.fetchone()[0]
-    out.write(f'\n-- {table}: {total} rows (one statement per {BATCH} rows)\n')
-    if not data_only:
-        out.write(f"TRUNCATE TABLE {table} RESTART IDENTITY;\n")
-    if total == 0:
-        print(f"{table}: 0 rows", flush=True)
+    name = _quote_identifier(table)
+    label = _comment_text(table)
+    if not columns:
+        out.write(f"\n-- {label}: SKIPPED (table or its dump columns are missing)\n")
+        print(f"{label}: skipped (missing table/columns)", flush=True)
         return 0
 
-    cur.execute(f'SELECT {columns} FROM {table} ORDER BY 1')  # noqa: S608 - table whitelist
+    select_list = ", ".join(_quote_identifier(column) for column in columns)
+    cur.execute(f"SELECT count(*) FROM {name}")  # noqa: S608 - quoted identifier
+    total = cur.fetchone()[0]
+    out.write(f"\n-- {label}: {total} rows (one statement per {BATCH} rows)\n")
+    if not data_only:
+        out.write(f"TRUNCATE TABLE {name} RESTART IDENTITY;\n")
+    if total == 0:
+        print(f"{label}: 0 rows", flush=True)
+        return 0
+
+    # Columns are selected individually (quoted) so every value is a plain COPY-text
+    # scalar; no `ORDER BY 1` (it fails on json/bytea and is not needed for a data load).
+    cur.execute(f"SELECT {select_list} FROM {name}")  # noqa: S608 - quoted identifier
     written = 0
     while True:
         rows = cur.fetchmany(BATCH)
         if not rows:
             break
-        values = "".join("\t(" + ", ".join(_literal(v) for v in row) + ")\n" for row in rows)
-        out.write(f"COPY {table} ({columns}) FROM stdin;\n{values}\n\\.\n")
+        header = f"COPY {name} ({select_list}) FROM stdin;\n"
+        values = "".join(_row_text(row) + "\n" for row in rows)
+        out.write(f"{header}{values}\\.\n")
         out.flush()
         written += len(rows)
-    print(f"{table}: {written} rows", flush=True)
+    print(f"{label}: {written} rows", flush=True)
     return written
+
+
+def _catalog_tables(cur):
+    """Base-table names in the current schema (one REPEATABLE READ snapshot)."""
+    cur.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' "
+        "ORDER BY table_name"
+    )
+    return [row[0] for row in cur.fetchall() if row[0] not in SKIP_TABLES]
+
+
+def dump_database(cur, out, data_only=False):
+    """Write the whole snapshot to ``out`` from one REPEATABLE READ, read-only session.
+
+    Data lines are COPY text: TAB-separated fields, ``\\N`` for NULL, escapes handled by
+    ``_literal``; ``\\.`` follows the last row of every block with no extra blank line.
+    """
+    cur.execute("SELECT version(), current_database(), now()")
+    server, database, started = cur.fetchone()
+    out.write("-- video-bot-r database backup\n")
+    out.write(f"-- created:  {datetime.now(timezone.utc).isoformat()}\n")
+    out.write(f"-- snapshot: {started.isoformat()} (single REPEATABLE READ, read-only)\n")
+    out.write(f"-- database: {database}\n")
+    out.write(f"-- server:   {server}\n")
+    out.write("-- tool:     scripts/pg_backup.py (psycopg2)\n")
+    out.write("-- format:   COPY text (TAB-delimited, \\N for NULL, one block per batch)\n")
+    out.write("-- RESTORE WARNING: TRUNCATE lines are a restore target; the file\n")
+    out.write("-- replaces the tables it contains. Take a fresh backup before restoring.\n\n")
+    out.write("BEGIN;\n")
+    for table in _catalog_tables(cur):
+        _write_table(cur, out, table, data_only)
+    out.write("\nCOMMIT;\n")
 
 
 def main(argv):
@@ -125,27 +220,8 @@ def main(argv):
     conn = _connect()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT version(), current_database(), now()")
-            server, database, started = cur.fetchone()
-            cur.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name"
-            )
-            tables = [row[0] for row in cur.fetchall() if row[0] not in SKIP_TABLES]
-
             with open(out_path, "w", encoding="utf-8", newline="") as out:
-                out.write("-- video-bot-r database backup\n")
-                out.write(f"-- created:  {datetime.now(timezone.utc).isoformat()}\n")
-                out.write(f"-- snapshot: {started.isoformat()} (single REPEATABLE READ, read-only)\n")
-                out.write(f"-- database: {database}\n")
-                out.write(f"-- server:   {server}\n")
-                out.write("-- tool:     scripts/pg_backup.py (psycopg2)\n")
-                out.write("-- RESTORE WARNING: TRUNCATE lines are a restore target; the file\n")
-                out.write("-- replaces the tables it contains. Take a fresh backup before restoring.\n\n")
-                out.write("BEGIN;\n")
-                for table in tables:
-                    _write_table(cur, out, table, data_only)
-                out.write("\nCOMMIT;\n")
+                dump_database(cur, out, data_only=data_only)
         conn.rollback()
     finally:
         conn.close()

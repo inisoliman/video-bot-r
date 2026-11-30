@@ -27,27 +27,42 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# قراءة المتغيرات من البيئة
+# قراءة المتغيرات من البيئة (تحقق/إنشاء البوت عند الطلب فقط، لا وقت الاستيراد)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
+bot = None
 
-if not BOT_TOKEN:
-    logger.error("❌ BOT_TOKEN not found in environment variables")
-    sys.exit(1)
 
-if not CHANNEL_ID:
-    logger.error("❌ CHANNEL_ID not found in environment variables")
-    sys.exit(1)
+def _require_runtime():
+    """يتحقق من الإعدادات وينشئ البوت مرة واحدة؛ يعيد البوت أو ``None``."""
+    global bot
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        logger.error("❌ BOT_TOKEN not found in environment variables")
+        return None
+    if not os.getenv("CHANNEL_ID"):
+        logger.error("❌ CHANNEL_ID not found in environment variables")
+        return None
+    if bot is None:
+        bot = telebot.TeleBot(token)
+    return bot
 
-# إنشاء البوت
-bot = telebot.TeleBot(BOT_TOKEN)
 
-def extract_thumbnails_from_channel():
+def extract_thumbnails_from_channel(telegram_bot=None):
     """
     استخراج thumbnails من القناة للفيديوهات التي لا تملك thumbnail_file_id.
+
+    ``telegram_bot`` حقن اختياري للاختبار (بلا إنشاء بوت/اتصال).
     """
     try:
         logger.info("🚀 Starting thumbnail extraction from channel...")
+
+        if telegram_bot is not None:
+            client = telegram_bot
+        else:
+            client = _require_runtime()
+            if client is None:
+                return 0
         
         # جلب الفيديوهات بدون thumbnail
         videos = db.get_videos_without_thumbnail(limit=1000)  # جلب حتى 1000 فيديو
@@ -73,7 +88,7 @@ def extract_thumbnails_from_channel():
                 
                 # جلب الرسالة من القناة
                 try:
-                    message = bot.forward_message(
+                    message = client.forward_message(
                         chat_id=video['chat_id'],  # نفس القناة
                         from_chat_id=video['chat_id'],
                         message_id=video['message_id']
@@ -81,7 +96,7 @@ def extract_thumbnails_from_channel():
                     
                     # حذف الرسالة المعاد توجيهها فوراً
                     try:
-                        bot.delete_message(video['chat_id'], message.message_id)
+                        client.delete_message(video['chat_id'], message.message_id)
                     except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                         pass
                     
@@ -113,7 +128,7 @@ def extract_thumbnails_from_channel():
                 time.sleep(0.5)
                 
             except Exception as e:
-                logger.error(f"❌ Error processing video {video['id']}: {e}")
+                logger.error(f"❌ Error processing video {video['id']}: {type(e).__name__}")
                 failed_count += 1
                 continue
         
@@ -125,12 +140,16 @@ def extract_thumbnails_from_channel():
         return total_updated
         
     except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
+        logger.error(f"❌ Fatal error: {type(e).__name__}", exc_info=True)
         return 0
 
 def main():
     """الدالة الرئيسية"""
     try:
+        client = _require_runtime()
+        if client is None:
+            sys.exit(1)
+
         logger.info("="*50)
         logger.info("Channel Thumbnail Extraction Script")
         logger.info("="*50)
@@ -141,14 +160,14 @@ def main():
         logger.info("✅ Database connected")
         
         # استخراج thumbnails
-        total = extract_thumbnails_from_channel()
+        total = extract_thumbnails_from_channel(client)
         
         logger.info(f"\n🎉 Completed! Total videos updated: {total}")
         
     except KeyboardInterrupt:
         logger.info("\n⚠️ Script interrupted by user")
     except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
+        logger.error(f"❌ Fatal error: {type(e).__name__}", exc_info=True)
         sys.exit(1)
 
 if __name__ == "__main__":

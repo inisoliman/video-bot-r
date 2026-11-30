@@ -7,7 +7,6 @@ from urllib.parse import urlparse
 import logging
 import json
 import time
-import telebot
 
 # استيراد المحلل الذكي الجديد من utils
 from utils import extract_video_metadata 

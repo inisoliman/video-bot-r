@@ -205,18 +205,6 @@ def _reply_target_for_call(call, user_id):
     return _parse_int(getattr(message, 'message_id', None))
 
 
-def _reply_markup(comment_id, prompt_id):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        inline_button(f"✍️ رد على #{comment_id} 🟢", STYLE_SUCCESS,
-                      callback_data=f"reply_comment::{comment_id}"),
-        inline_button(f"👁️ المحادثة #{comment_id} 🔵", STYLE_PRIMARY,
-                      callback_data=f"thread_view::{comment_id}::0"),
-    )
-    markup.add(inline_button("↩️ إلغاء 🟡", STYLE_DANGER, callback_data=f"cancel_reply::{comment_id}"))
-    return markup
-
-
 def _split_callback(call):
     return str(getattr(call, 'data', '') or '').split("::")
 
@@ -910,7 +898,12 @@ def evaluate_reply_binding(state, current_admin_id, admin_ids, latest):
 
 
 def deliver_reply(bot, comment, reply_text):
-    """إشعار العضو بالرد (منفصل عن حفظه). يعيد 'delivered' | 'blocked' | 'failed'."""
+    """إشعار العضو بالرد (منفصل عن حفظه).
+
+    Returns:
+        'delivered' (رسالة مؤكدة من تيليجرام) | 'blocked' | 'failed' | 'unconfirmed'
+        (الدالة أعادت None/False فلا يجوز إعلان التسليم).
+    """
     body = safe_html(reply_text, 2000)
     title = safe_html(comment.get('display_title') or comment.get('video_caption')
                       or comment.get('video_name') or "فيديو", 80)
@@ -922,8 +915,7 @@ def deliver_reply(bot, comment, reply_text):
         "اكتب /my_comments لمتابعة المحادثة"
     )
     try:
-        bot.send_message(int(comment['user_id']), text, parse_mode="HTML")
-        return 'delivered'
+        result = bot.send_message(int(comment['user_id']), text, parse_mode="HTML")
     except Exception as exc:
         description = str(getattr(exc, 'description', '') or exc).lower()
         if 'blocked' in description or 'chat not found' in description or 'deactivated' in description:
@@ -932,6 +924,11 @@ def deliver_reply(bot, comment, reply_text):
             return 'blocked'
         logger.error("Reply notification to user %s failed: %s", comment.get('user_id'), exc)
         return 'failed'
+    if result is None or result is False:
+        logger.warning("Reply notification to user %s unconfirmed (send returned %r)",
+                       comment.get('user_id'), result)
+        return 'unconfirmed'
+    return 'delivered'
 
 
 def process_reply_text(bot, message, admin_ids):
@@ -964,11 +961,24 @@ def process_reply_text(bot, message, admin_ids):
             return True
 
         pending_comment_id = _parse_int(context.get('comment_id'))
+        latest_error = False
         try:
             latest = db.get_latest_thread_message(pending_comment_id) if pending_comment_id else None
         except Exception as exc:
-            logger.warning("Could not read thread fingerprint: %s", exc)
+            logger.warning("Could not read thread fingerprint: %s", type(exc).__name__)
             latest = None
+            latest_error = True
+
+        if latest_error:
+            # فشل القراءة ليس «رسالة جديدة»: نُبقي الحالة كي لا تضيع مسودة الأدمن
+            # ويُطلب منه إعادة المحاولة بصدق (القارئ الصارم يرفع عند فشل القاعدة).
+            _safe_send(
+                bot,
+                user_id,
+                "⚠️ تعذّر التحقق من المحادثة الآن (خطأ في قاعدة البيانات).\n"
+                "لم يُحفظ ردك ولم يُلغَ؛ ردّك ما زال بانتظار الإرسال، أعد إرساله بعد قليل.",
+            )
+            return True
 
         ok, reason, comment_id = evaluate_reply_binding(state, user_id, admin_ids, latest)
         if not ok:
@@ -1002,6 +1012,9 @@ def process_reply_text(bot, message, admin_ids):
         elif delivery == 'blocked':
             note = ("⚠️ <b>الرد محفوظ في المحادثة</b>، لكن تعذّر إشعار العضو "
                     "(ربما أوقف المحادثة مع البوت). سيقرأه عند فتح /my_comments.")
+        elif delivery == 'unconfirmed':
+            note = ("⚠️ <b>الرد محفوظ في المحادثة</b>، لكن لم يتأكد إرسال الإشعار للعضو. "
+                    "لا تعد إرساله - سيظهر في سجل المحادثة.")
         else:
             note = ("⚠️ <b>الرد محفوظ في المحادثة</b>، لكن فشل إرسال الإشعار للعضو. "
                     "لا تعد إرساله - سيظهر في سجل المحادثة.")
@@ -2006,6 +2019,49 @@ def process_title_text(bot, message, admin_ids):
         _safe_send(bot, user_id, "❌ حدث خطأ، حاول مرة أخرى")
         return True
 
+def _delete_outcome(value):
+    """(kind, count) لنتيجة دالة حذف صارمة: 'unknown' | 'none' | 'deleted'.
+
+    عقود القاعدة الحالية لدوال الحذف الجماعي: العدّاد الحقيقي (int) عند الالتزام
+    المؤكد، والاستثناء عند فشل القاعدة. None/True (أو أي قيمة غير عددية) تعني
+    «نتيجة غير مؤكدة» فلا يجوز عرضها كنجاح، و0 تعني «لا مطابق» لا «نجاح بحذف صفر».
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 'unknown', None
+    if value <= 0:
+        return 'none', 0
+    return 'deleted', value
+
+
+def _report_bulk_delete(bot, call, kind, count, title, details=()):
+    """إبلاغ صادق عن نتيجة حذف جماعي: مؤكدة/غير مؤكدة/لا شيء مطابق."""
+    details_html = ''.join(f"{line}\n" for line in details)
+    if kind == 'deleted':
+        answer = f"✅ تم حذف {count} محادثة"
+        body = (f"🗑️ <b>{title}</b>\n\n"
+                f"{details_html}"
+                f"عدد المحادثات المحذوفة: {safe_html(count, 10)}")
+        alert = False
+    elif kind == 'none':
+        answer = "ℹ️ لا توجد محادثات مطابقة. لم يُحذف شيء."
+        body = (f"ℹ️ <b>{title}</b>\n\n"
+                f"{details_html}"
+                "لا توجد محادثات مطابقة لشرط الحذف؛ لم يُحذف شيء.")
+        alert = True
+    else:
+        answer = ("⚠️ نتيجة الحذف غير مؤكدة (قاعدة البيانات). "
+                  "راجع المحادثات قبل أي إعادة محاولة.")
+        body = (f"⚠️ <b>{title}</b>\n\n"
+                f"{details_html}"
+                "تعذّر تأكيد نتيجة الحذف (خطأ في قاعدة البيانات).\n"
+                "قد يكون الحذف قد اكتمل أو لم يبدأ - راجع المحادثات قبل أي إعادة محاولة.")
+        alert = True
+    _answer(bot, call, answer, alert=alert)
+    message = getattr(call, 'message', None)
+    if message is not None:
+        _safe_edit(bot, message.chat.id, message.message_id, body)
+
+
 def handle_delete_all_comments(bot, user_id, admin_ids):
     """حذف جميع التعليقات"""
     try:
@@ -2038,7 +2094,7 @@ def handle_delete_all_comments(bot, user_id, admin_ids):
 
 
 def confirm_delete_all_comments(bot, call, admin_ids):
-    """تأكيد حذف جميع التعليقات"""
+    """تأكيد حذف جميع التعليقات (نتيجة مؤكدة أو «غير مؤكدة»، لا نجاح وهمي)."""
     try:
         user_id = call.from_user.id
 
@@ -2046,17 +2102,14 @@ def confirm_delete_all_comments(bot, call, admin_ids):
             _answer(bot, call, "⛔ هذا الأمر للإدارة فقط", alert=True)
             return
 
-        deleted_count = db.delete_all_comments()
-        _answer(bot, call, f"✅ تم حذف {deleted_count} محادثة")
-        message = getattr(call, 'message', None)
-        if message is not None:
-            _safe_edit(
-                bot,
-                message.chat.id,
-                message.message_id,
-                f"🗑️ <b>تم حذف جميع المحادثات</b>\n\n"
-                f"عدد المحادثات المحذوفة: {safe_html(deleted_count, 10)}",
-            )
+        try:
+            result = db.delete_all_comments()
+        except Exception as exc:
+            logger.error("delete_all_comments failed: %s", type(exc).__name__)
+            kind, count = 'unknown', None
+        else:
+            kind, count = _delete_outcome(result)
+        _report_bulk_delete(bot, call, kind, count, "حذف جميع المحادثات")
 
     except Exception as e:
         logger.error("Error in confirm_delete_all_comments: %s", e, exc_info=True)
@@ -2121,19 +2174,15 @@ def confirm_delete_user_comments(bot, call, admin_ids):
         if not target_user_id:
             _answer(bot, call, "❌ رقم العضو غير صالح", alert=True)
             return
-        deleted_count = db.delete_user_comments(target_user_id)
-
-        _answer(bot, call, f"✅ تم حذف {deleted_count} محادثة")
-        message = getattr(call, 'message', None)
-        if message is not None:
-            _safe_edit(
-                bot,
-                message.chat.id,
-                message.message_id,
-                f"🗑️ <b>تم حذف محادثات العضو</b>\n\n"
-                f"العضو: <code>{target_user_id}</code>\n"
-                f"عدد المحادثات المحذوفة: {safe_html(deleted_count, 10)}",
-            )
+        try:
+            result = db.delete_user_comments(target_user_id)
+        except Exception as exc:
+            logger.error("delete_user_comments failed: %s", type(exc).__name__)
+            kind, count = 'unknown', None
+        else:
+            kind, count = _delete_outcome(result)
+        _report_bulk_delete(bot, call, kind, count, "حذف محادثات العضو",
+                            [f"العضو: <code>{safe_html(target_user_id, 20)}</code>"])
 
     except Exception as e:
         logger.error("Error in confirm_delete_user_comments: %s", e, exc_info=True)
@@ -2193,19 +2242,15 @@ def confirm_delete_old_comments(bot, call, admin_ids):
         if days is None or days < 0:
             _answer(bot, call, "❌ عدد الأيام غير صالح", alert=True)
             return
-        deleted_count = db.delete_old_comments(days)
-
-        _answer(bot, call, f"✅ تم حذف {deleted_count} محادثة")
-        message = getattr(call, 'message', None)
-        if message is not None:
-            _safe_edit(
-                bot,
-                message.chat.id,
-                message.message_id,
-                f"🗑️ <b>تم حذف المحادثات القديمة</b>\n\n"
-                f"الأقدم من: {safe_html(days, 10)} يوم\n"
-                f"عدد المحادثات المحذوفة: {safe_html(deleted_count, 10)}",
-            )
+        try:
+            result = db.delete_old_comments(days)
+        except Exception as exc:
+            logger.error("delete_old_comments failed: %s", type(exc).__name__)
+            kind, count = 'unknown', None
+        else:
+            kind, count = _delete_outcome(result)
+        _report_bulk_delete(bot, call, kind, count, "حذف المحادثات القديمة",
+                            [f"الأقدم من: {safe_html(days, 10)} يوم"])
 
     except Exception as e:
         logger.error("Error in confirm_delete_old_comments: %s", e, exc_info=True)

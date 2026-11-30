@@ -120,6 +120,103 @@ class SchemaBootstrapTest(support.OfflineTestCase):
             if "INSERT INTO video_comment_messages" in sql:
                 self.assertIn("ON CONFLICT DO NOTHING", sql)
 
+    def test_group_cleanup_lease_column_is_added_additively(self):
+        _outcome, conn = run_schema()
+        lease = [sql for sql in conn.normalized()
+                 if "group_message_cleanup" in sql and "claimed_at" in sql]
+        self.assertTrue(lease)
+        self.assertTrue(any("ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP" in sql
+                            for sql in lease))
+        self.assertFalse(any("DROP COLUMN" in sql for sql in lease))
+
+    def test_mark_group_anchor_serializes_and_uses_protected_status(self):
+        fake = support.FakeDb()
+        original = db_manager.get_db_connection
+        db_manager.get_db_connection = fake.connect
+        try:
+            self.assertTrue(db_manager.mark_group_message_anchor(-100123, 99, 3600))
+        finally:
+            db_manager.get_db_connection = original
+        statements = fake.connection.normalized()
+        self.assertIn("pg_advisory_xact_lock", statements[0])
+        self.assertIn("ORDER BY message_id DESC, id DESC", "\n".join(statements))
+        self.assertIn("status IN ('pending', 'deleting', 'protected')", "\n".join(statements))
+        self.assertIn("VALUES (%s, %s, 'anchor', 'protected'", "\n".join(statements))
+        self.assertEqual(fake.connection.committed, 1)
+
+    def test_pending_welcome_is_promoted_to_protected_instead_of_returning(self):
+        fake = support.FakeDb(rows_by_index={
+            1: [{"id": 3, "message_id": 99, "kind": "message", "status": "pending"}],
+            3: [],
+        })
+        original = db_manager.get_db_connection
+        db_manager.get_db_connection = fake.connect
+        try:
+            self.assertTrue(db_manager.mark_group_message_anchor(-100123, 99, 3600))
+        finally:
+            db_manager.get_db_connection = original
+        statements = "\n".join(fake.connection.normalized())
+        self.assertIn("ON CONFLICT (chat_id, message_id) DO UPDATE SET", statements)
+        self.assertIn("kind = 'anchor', status = 'protected'", statements)
+        self.assertNotIn("RETURNING id", statements)
+
+    def test_pending_older_welcome_does_not_demote_newer_anchor(self):
+        fake = support.FakeDb(rows_by_index={
+            1: [{"id": 3, "message_id": 99, "kind": "message", "status": "pending"}],
+            2: [{"id": 7, "message_id": 100}],
+        })
+        original = db_manager.get_db_connection
+        db_manager.get_db_connection = fake.connect
+        try:
+            self.assertTrue(db_manager.mark_group_message_anchor(-100123, 99, 3600))
+        finally:
+            db_manager.get_db_connection = original
+        statements = "\n".join(fake.connection.normalized())
+        self.assertIn("id <> %s", statements)
+        self.assertNotIn("ON CONFLICT (chat_id, message_id) DO UPDATE SET", statements)
+
+    def test_claim_query_excludes_anchor_rows(self):
+        fake = support.ScriptedExecuteQuery(db_manager).install()
+        try:
+            db_manager.claim_due_group_deletions(limit=25)
+            sql = fake.calls[0][0]
+        finally:
+            fake.restore()
+        self.assertIn("status = 'pending'", sql)
+        self.assertIn("kind <> 'anchor'", sql)
+        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+
+    def test_disable_and_purge_never_touch_protected_anchors(self):
+        fake = support.ScriptedExecuteQuery(db_manager).install()
+        try:
+            db_manager.cancel_pending_group_deletions()
+            db_manager.purge_finished_group_deletions()
+            cancel_sql, purge_sql = fake.calls[0][0], fake.calls[1][0]
+        finally:
+            fake.restore()
+        self.assertIn("kind <> 'anchor'", cancel_sql)
+        self.assertIn("kind <> 'anchor'", purge_sql)
+
+    def test_normalize_group_anchors_uses_lock_and_deterministic_active_order(self):
+        fake = support.FakeDb(rows_by_index={
+            0: [{"chat_id": -100123}],
+            2: [{"id": 7, "message_id": 99}],
+        })
+        original = db_manager.get_db_connection
+        db_manager.get_db_connection = fake.connect
+        try:
+            self.assertTrue(db_manager.normalize_group_anchors())
+        finally:
+            db_manager.get_db_connection = original
+        statements = "\n".join(fake.connection.normalized())
+        self.assertIn("pg_advisory_xact_lock", statements)
+        self.assertIn("ORDER BY message_id DESC, id DESC", statements)
+        self.assertIn("ORDER BY chat_id", statements)
+        self.assertIn("status IN ('pending', 'deleting', 'protected')", statements)
+        self.assertIn("SET kind = 'anchor', status = 'protected'", statements)
+        self.assertIn("SET kind = 'message', status = 'pending'", statements)
+        self.assertNotIn("created_at DESC", statements)
+
 
 class ThreadPersistenceContractTest(support.OfflineTestCase):
     def setUp(self):

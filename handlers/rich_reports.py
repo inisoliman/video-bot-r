@@ -97,8 +97,13 @@ def send_rich_or_plain(bot, chat_id, rich_message, plain_text):
             logger.warning("Rich report unconfirmed for %s (send_rich_message returned None)",
                            chat_id)
     try:
-        bot.send_message(chat_id, plain_text, parse_mode='HTML')
-        return True
+        result = bot.send_message(chat_id, plain_text, parse_mode='HTML')
     except Exception as exc:
         logger.warning("Plain report fallback failed for %s: %s", chat_id, type(exc).__name__)
         return False
+    if result is None or result is False:
+        # لا نعلن نجاحاً بلا تأكيد من تيليجرام (نفس قاعدة مسار Rich أعلاه)
+        logger.warning("Plain report fallback unconfirmed for %s (send_message returned %r)",
+                       chat_id, result)
+        return False
+    return True

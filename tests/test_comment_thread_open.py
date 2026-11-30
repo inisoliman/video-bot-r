@@ -244,6 +244,13 @@ class RealCallbackThreadOpenTest(_HandlerGlobalsCase):
                        get_thread_messages=fake_db.get_thread_messages,
                        mark_thread_preferred=fake_db.mark_thread_preferred,
                        get_latest_thread_message=lambda comment_id: fake_db.messages[-1])
+        # الاشتراك بديل صريح للاختبار فقط: الفحص الحقيقي يقرأ القنوات من القاعدة
+        # (محجوبة) ثم يستدعي get_chat_member (HTTP محجوب)، فيفشل مغلقاً ويحجب
+        # الصفحة المقصودة. مقبض الاشتراك الحقيقي لا يُعطَّل في الإنتاج.
+        for module in {callback_handlers, handlers_package.helpers,
+                       handlers_package.user_handlers}:
+            if hasattr(module, "check_subscription"):
+                self.real_stub(module, check_subscription=lambda bot, user_id: (True, []))
         # البحث عن الفيديو (لAlt إظهار كلمة "تعليقات" الزر) بديل صريح
         videos = _FakeVideoDb()
         for module in {callback_handlers, handlers_package.helpers}:

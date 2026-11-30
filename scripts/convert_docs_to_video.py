@@ -44,7 +44,8 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
     video_id = video_record['id']
     old_file_id = video_record['file_id']
     caption = video_record.get('caption', '')
-    
+    sent_msg = None
+
     try:
         # 1. فحص حجم الملف
         file_info = bot.get_file(old_file_id)
@@ -68,10 +69,6 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
         
         if not sent_msg.video:
             logger.error(f"Video {video_id}: send_video did not return a video object")
-            try:
-                bot.delete_message(admin_id, sent_msg.message_id)
-            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-                pass
             return 'error'
         
         # 4. استخراج البيانات الجديدة
@@ -86,13 +83,14 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
                 thumbnail_file_id = COALESCE(%s, thumbnail_file_id)
             WHERE id = %s
         """
-        execute_query(update_sql, (new_file_id, new_thumb_id, video_id), commit=True)
-        
-        # 6. حذف الرسالة المؤقتة من الأدمن
-        try:
-            bot.delete_message(admin_id, sent_msg.message_id)
-        except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-            pass
+        # النجاح لا يُحتسب إلا بنتيجة كتابة مؤكدة (True صريحة) من طبقة القاعدة؛
+        # execute_query يبتلع psycopg2.Error ويعيد False/None فلا يُحتسب نجاح.
+        # لا إعادة إرسال/رفع عند نتيجة غير مؤكدة: النتيجة 'error' فقط.
+        write_ok = execute_query(
+            update_sql, (new_file_id, new_thumb_id, video_id), commit=True) is True
+        if not write_ok:
+            logger.error(f"Video {video_id}: database update was not confirmed")
+            return 'error'
         
         logger.info(f"✅ Video {video_id}: Converted to real VIDEO with thumb={new_thumb_id is not None}")
         return 'success'
@@ -109,8 +107,15 @@ def convert_single_video(bot, video_record, admin_id, channel_id):
         logger.error(f"API error converting video {video_id}: {e}")
         return 'error'
     except Exception as e:
-        logger.error(f"Error converting video {video_id}: {e}")
+        logger.error(f"Error converting video {video_id}: {type(e).__name__}")
         return 'error'
+    finally:
+        # حذف الرسالة المؤقتة دائماً إن أُنشئت (لا تبقى نسخة في محادثة الأدمن)
+        if sent_msg is not None:
+            try:
+                bot.delete_message(admin_id, sent_msg.message_id)
+            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
+                pass
 
 
 def run_convert_all_docs(bot, chat_id, message_id):

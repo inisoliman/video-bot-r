@@ -405,7 +405,7 @@ def install_fakes():
     fake = FakeDb()
     for name in ("search_videos", "get_videos", "get_categories_tree", "get_miniapp_categories"):
         setattr(db_manager, name, getattr(fake, name))
-    helpers.get_required_channels = lambda: []
+    helpers.fetch_admin_required_channels = lambda: []
     return fake
 
 

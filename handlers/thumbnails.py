@@ -11,9 +11,11 @@ import logging
 
 from telebot.types import InlineKeyboardMarkup
 
-import db_manager
 from db_manager import get_video_by_id, set_default_thumbnail, update_video_thumbnail
-from state_manager import clear_user_waiting_state, read_state_row, set_user_state
+from state_manager import (
+    clear_user_waiting_state, read_state_row, read_state_row_strict, set_user_state,
+)
+from .admin_flows import pending_flow_refusal_text
 from .button_styles import STYLE_DANGER, inline_button
 
 logger = logging.getLogger(__name__)
@@ -78,10 +80,36 @@ def _best_effort_clear(user_id):
         logger.warning("Best-effort thumbnail state cleanup failed: %s", type(exc).__name__)
 
 
+def _refuse_pending_flow(user_id, new_state):
+    """True إذا كانت هناك عملية أخرى معلّقة (أو تعذّرت القراءة) فيُرفض البدء بلا كتابة.
+
+    نفس الحالة = إعادة تشغيل نفس التدفق (سلوك قائم). الحارس يقرأ بالقارئ الصارم
+    ``read_state_row_strict``: فشل القاعدة يُرفع بدل أن يصير «لا حالة»، فيُرفض
+    البدء (fail closed) بدل الكتابة فوق عملية قائمة. قراءة التدفق نفسه في
+    ``_gate`` تبقى متساهلة كما هي.
+    """
+    try:
+        pending = read_state_row_strict(user_id)
+    except Exception as exc:
+        logger.warning("Could not read pending thumbnail state for %s: %s",
+                       user_id, type(exc).__name__)
+        return True, ("⚠️ تعذّرت قراءة حالتك الحالية (خطأ في قاعدة البيانات)، ولم تبدأ "
+                      "العملية كي لا تطمس عملية قائمة. أعد المحاولة أو أرسل /cancel.")
+    state = pending.get('state') if isinstance(pending, dict) else None
+    if state and state != new_state:
+        return True, pending_flow_refusal_text(state)
+    return False, ""
+
+
 def begin(bot, user_id, admin_ids, action):
     """action: set_default_thumb | manual_thumb -> (ok, prompt_shown)."""
     if not _is_admin(user_id, admin_ids):
         return False, "⛔ هذا الأمر للإدارة فقط"
+    target_state = STATE_THUMB_VIDEO_ID if action == 'manual_thumb' else STATE_DEFAULT_THUMB
+    refused, reason = _refuse_pending_flow(user_id, target_state)
+    if refused:
+        bot.send_message(user_id, reason)
+        return False, "توجد عملية أخرى قائمة؛ ألغِها بـ /cancel أولاً"
     if action == 'manual_thumb':
         ok = _ask(bot, user_id, STATE_THUMB_VIDEO_ID, PROMPT_VIDEO_ID, {'admin_id': user_id})
         return ok, "أرسل رقم الفيديو"

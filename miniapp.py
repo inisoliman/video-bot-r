@@ -279,6 +279,9 @@ def _parse_init_data(init_data):
         check_pairs.append((key, value))
     if not received_hash or not check_pairs:
         return None
+    # Telegram WebApp hashes are exactly 64 lowercase ASCII hex characters.
+    if re.fullmatch(r"[0-9a-f]{64}", received_hash) is None:
+        return None
     check_pairs.sort(key=lambda pair: pair[0])
     data_check_string = "\n".join(f"{key}={value}" for key, value in check_pairs)
     return check_pairs, data_check_string, received_hash
@@ -1538,7 +1541,14 @@ def _as_mapping(row):
 
 
 def _subscription_ok(bot, user_id):
-    """(True, None) أو (False, ردّ). نفس سياسة البوت؛ أي خطأ = رفض (fail closed)."""
+    """(True, None) أو (False, ردّ). نفس سياسة البوت؛ أي خطأ = رفض (fail closed).
+
+    تمييز مهم: ``check_subscription`` تعيد ``(False, [])`` حين *تعذّر* التحقق
+    (فشل قراءة القنوات من القاعدة أو فشل استدعاء تيليجرام)، و``(False, [قنوات])``
+    حين ثبت عدم الاشتراك. الأولى ليست «غير مشترك»: نعيد
+    ``subscription_check_failed`` (قابلة لإعادة المحاولة) بلا ادّعاء قناة،
+    والثانية فقط تعيد ``subscription_required``.
+    """
     # استيراد كسول: handlers.helpers يستورد miniapp نفسه في المستوى الأعلى (دورة)
     try:
         from handlers import helpers
@@ -1546,13 +1556,17 @@ def _subscription_ok(bot, user_id):
         logger.warning("Mini App subscription helper unavailable: %s", type(exc).__name__)
         return False, _error("subscription_check_failed", 403)
     try:
-        subscribed, _channels = helpers.check_subscription(bot, user_id)
+        subscribed, unsubscribed_channels = helpers.check_subscription(bot, user_id)
     except Exception as exc:
         logger.warning("Mini App subscription check failed: %s", type(exc).__name__)
         return False, _error("subscription_check_failed", 403)
-    if not subscribed:
-        return False, _error("subscription_required", 403)
-    return True, None
+    if subscribed:
+        return True, None
+    if not unsubscribed_channels:
+        # «تعذّر التحقق» لا «غير مشترك»: لا نُغلق الباب نهائياً ولا نكشف قناة
+        logger.warning("Mini App subscription verification unavailable for user %s", user_id)
+        return False, _error("subscription_check_failed", 403)
+    return False, _error("subscription_required", 403)
 
 
 def _field(video, key):

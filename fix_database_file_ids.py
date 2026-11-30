@@ -28,23 +28,53 @@ logger = logging.getLogger(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
 
-if not BOT_TOKEN:
-    logger.error("❌ BOT_TOKEN not found in environment variables")
-    sys.exit(1)
+# البوت يُنشأ عند الطلب فقط (لا اتصال/تحقق وقت الاستيراد)
+bot = None
 
-if not CHANNEL_ID:
-    logger.error("❌ CHANNEL_ID not found in environment variables")
-    sys.exit(1)
 
-# إنشاء البوت
-bot = telebot.TeleBot(BOT_TOKEN)
+def _require_telegram_config():
+    """يتحقق من إعدادات Telegram ويعيد admin_id الأول، أو None مع سبب مسجّل."""
+    global bot
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        logger.error("❌ BOT_TOKEN not found in environment variables")
+        return None
+    if not os.getenv("CHANNEL_ID"):
+        logger.error("❌ CHANNEL_ID not found in environment variables")
+        return None
+    admin_ids = [part.strip() for part in os.getenv("ADMIN_IDS", "").split(",") if part.strip()]
+    if not admin_ids:
+        logger.error("❌ ADMIN_IDS not found in environment variables")
+        return None
+    try:
+        admin_id = int(admin_ids[0])
+    except ValueError:
+        logger.error("❌ ADMIN_IDS is not a numeric Telegram user id")
+        return None
+    if bot is None:
+        bot = telebot.TeleBot(token)
+    return admin_id
 
-def fix_database_file_ids():
+
+def fix_database_file_ids(telegram_bot=None, admin_id=None):
     """
     إصلاح قاعدة البيانات بجلب file_id و thumbnail من القناة.
+
+    ``telegram_bot``/``admin_id`` اختياريان للاختبار: عند تمريرهما لا يُنشأ بوت.
     """
     try:
         logger.info("🚀 Starting database fix: fetching file_id and thumbnails from channel...")
+
+        if telegram_bot is not None:
+            bot_client = telegram_bot
+        else:
+            admin_id = _require_telegram_config()
+            if admin_id is None:
+                return 0
+            bot_client = bot
+        if admin_id is None:
+            logger.error("❌ No admin ID configured")
+            return 0
         
         # جلب جميع الفيديوهات من قاعدة البيانات
         sql = """
@@ -78,17 +108,8 @@ def fix_database_file_ids():
                 
                 # جلب الرسالة من القناة باستخدام forward
                 try:
-                    # نحاول forward للبوت نفسه (Saved Messages)
-                    # هذا يعمل لأننا نرسل لمكان مختلف
-                    admin_ids = os.getenv("ADMIN_IDS", "").split(",")
-                    if admin_ids and admin_ids[0]:
-                        admin_id = int(admin_ids[0])
-                    else:
-                        logger.error("No admin ID found")
-                        continue
-                    
                     # نسخ الرسالة للأدمن
-                    forwarded = bot.forward_message(
+                    forwarded = bot_client.forward_message(
                         chat_id=admin_id,
                         from_chat_id=video['chat_id'],
                         message_id=video['message_id']
@@ -99,28 +120,39 @@ def fix_database_file_ids():
                         new_file_id = forwarded.video.file_id
                         new_thumbnail_id = forwarded.video.thumb.file_id if forwarded.video.thumb else None
                         
-                        # تحديث قاعدة البيانات
+                        # تحديث قاعدة البيانات: commit=True صريح + احتساب فقط عند
+                        # نتائج كتابة مؤكدة (صف مُعاد). execute_query يبتلع أخطاء psycopg2
+                        # ويعيد False/None، فلا يُحتسب أي تحديث غير مؤكد.
                         update_sql = """
                             UPDATE video_archive
                             SET file_id = %s, thumbnail_file_id = %s
                             WHERE id = %s
+                            RETURNING id
                         """
-                        db.execute_query(update_sql, (new_file_id, new_thumbnail_id, video['id']))
-                        
-                        total_updated += 1
-                        logger.info(f"✅ Updated video {video['id']}: file_id={bool(new_file_id)}, thumbnail={bool(new_thumbnail_id)}")
+                        updated_rows = db.execute_query_strict(
+                            update_sql,
+                            (new_file_id, new_thumbnail_id, video['id']),
+                            fetch="all",
+                            commit=True,
+                        )
+                        if updated_rows:
+                            total_updated += 1
+                            logger.info(f"✅ Updated video {video['id']}: file_id={bool(new_file_id)}, thumbnail={bool(new_thumbnail_id)}")
+                        else:
+                            failed_count += 1
+                            logger.error(f"❌ Update not confirmed for video {video['id']} (no matching row or DB error)")
                     else:
                         logger.warning(f"⚠️ Forwarded message for video {video['id']} is not a video")
                         failed_count += 1
                     
                     # حذف الرسالة المعاد توجيهها
                     try:
-                        bot.delete_message(admin_id, forwarded.message_id)
+                        bot_client.delete_message(admin_id, forwarded.message_id)
                     except Exception:  # noqa: BLE001 - لا نُخفي BaseException
                         pass
                     
                 except Exception as e:
-                    logger.error(f"❌ Error forwarding message for video {video['id']}: {e}")
+                    logger.error(f"❌ Error forwarding message for video {video['id']}: {type(e).__name__}")
                     failed_count += 1
                     continue
                 
@@ -128,7 +160,7 @@ def fix_database_file_ids():
                 time.sleep(0.3)
                 
             except Exception as e:
-                logger.error(f"❌ Error processing video {video['id']}: {e}")
+                logger.error(f"❌ Error processing video {video['id']}: {type(e).__name__}")
                 failed_count += 1
                 continue
         
@@ -141,7 +173,7 @@ def fix_database_file_ids():
         return total_updated
         
     except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
+        logger.error(f"❌ Fatal error: {type(e).__name__}", exc_info=True)
         return 0
 
 def main():
@@ -150,21 +182,25 @@ def main():
         logger.info("="*50)
         logger.info("Database Fix Script - Fetch file_id from Channel")
         logger.info("="*50)
-        
+
+        admin_id = _require_telegram_config()
+        if admin_id is None:
+            sys.exit(1)
+
         # التحقق من الاتصال بقاعدة البيانات
         logger.info("🔌 Connecting to database...")
         db.ensure_schema()
         logger.info("✅ Database connected")
-        
+
         # إصلاح قاعدة البيانات
-        total = fix_database_file_ids()
-        
+        total = fix_database_file_ids(bot, admin_id)
+
         logger.info(f"\n🎉 Completed! Total videos updated: {total}")
-        
+
     except KeyboardInterrupt:
         logger.info("\n⚠️ Script interrupted by user")
     except Exception as e:
-        logger.error(f"❌ Fatal error: {e}", exc_info=True)
+        logger.error(f"❌ Fatal error: {type(e).__name__}", exc_info=True)
         sys.exit(1)
 
 if __name__ == "__main__":

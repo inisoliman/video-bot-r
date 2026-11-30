@@ -6,7 +6,6 @@ import math
 import re
 import logging
 import os
-from html import escape as html_escape
 from .button_styles import (
     STYLE_DANGER,
     STYLE_PRIMARY,
@@ -18,12 +17,11 @@ from .button_styles import (
 from db_manager import (
     get_child_categories, get_category_by_id, get_user_video_rating,
     get_video_rating_stats, VIDEOS_PER_PAGE, CALLBACK_DELIMITER,
-    get_required_channels, is_video_favorite, get_categories_tree,
+    fetch_admin_required_channels, is_video_favorite, get_categories_tree,
     get_videos_ratings_bulk,  # إضافة الدالة الجديدة
 )
 from utils import video_title, clean_display_title
 from miniapp import miniapp_url, MINIAPP_KEYBOARD_TEXT
-from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -154,52 +152,71 @@ def members_can_add_bots(bot, chat_id):
     return bool(getattr(permissions, "can_add_bots", False))
 
 
-def _int_id(value):
-    """معرّف رقمي صحيح أو None (بيانات بيئة/إعدادات غير موثوقة)."""
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return None
+_SUBSCRIBED_STATUSES = frozenset({"member", "administrator", "creator"})
+
+
+def _member_is_subscribed(member):
+    """عضوية صالحة: member/administrator/creator، أو restricted مع is_member=True.
+
+    «restricted» حالة صحيحة لعضو ما زال داخل القناة (القيود على الإرسال فقط)،
+    فيُحسب مشتركاً عندما يؤكد ``is_member`` ذلك.
+    """
+    status = getattr(member, "status", None)
+    if status in _SUBSCRIBED_STATUSES:
+        return True
+    return status == "restricted" and bool(getattr(member, "is_member", False))
+
 
 def check_subscription(bot, user_id):
+    """(is_subscribed, unsubscribed_channels) — لا يُمنح وصول عند أي تعذّر تحقّق.
+
+    - لا قنوات مطلوبة بعد قراءة ناجحة ومؤكدة: ``(True, [])``.
+    - تعذّر قراءة القنوات من القاعدة (قراءة صارمة): ``(False, [])`` = «تعذّر
+      التحقق»، فلا منح ولا ادّعاء قنوات ناقصة؛ المستدعي يعرض إعادة المحاولة.
+    - عدم الاشتراك يُستدل عليه بكائن العضوية نفسه (left/kicked/restricted بلا
+      is_member)، فتُعرض قناته تحديداً.
+    - أي استثناء API (400 «bad request» أو غيره) أو خطأ غير متوقع = تعذّر تحقق:
+      رفض بلا ادّعاء أن المستخدم غير مشترك، وبلا تسجيل وصف الخطأ (النوع فقط).
+    الأدمن (قائمة ``ADMIN_IDS``) يبقى مستثنى كما هو موثّق.
     """
-    Verifies if a user is subscribed to all required channels.
-    This function is now centralized here.
-    """
-    required_channels = get_required_channels()
-    if not required_channels:
-        return True, []
-    # أدمن من يدير القنوات المطلوبة يملكها أصلاً: لا نداء API لكل قناة
     try:
         admins = get_admin_ids()
     except Exception as exc:  # noqa: BLE001 - القائمة اختيارية للتحسين فقط
-        logger.debug(f"Admin list unavailable for subscription check: {type(exc).__name__}")
+        logger.debug("Admin list unavailable for subscription check: %s", type(exc).__name__)
         admins = set()
     if user_id in admins:
         return True, []
-    
+
+    try:
+        required_channels = fetch_admin_required_channels()
+    except Exception as exc:  # noqa: BLE001 - أي فشل قراءة = لا منح
+        logger.error("Required channels lookup failed: %s", type(exc).__name__)
+        return False, []
+
+    if not required_channels:
+        return True, []
+
     unsubscribed = []
+    verified = 0
     for channel in required_channels:
         try:
             member = bot.get_chat_member(channel['channel_id'], user_id)
-            if member.status not in ['member', 'administrator', 'creator']:
-                unsubscribed.append(channel)
-        except telebot.apihelper.ApiTelegramException as e:
-            error_msg = str(e.description).lower() if hasattr(e, 'description') else str(e).lower()
-            if 'user not found' in error_msg or 'chat not found' in error_msg or 'bad request' in error_msg:
-                logger.warning(f"Could not check user {user_id} in channel {channel['channel_id']}. Assuming subscribed. Error: {e}")
-            elif 'forbidden' in error_msg or 'kicked' in error_msg or 'left' in error_msg:
-                # المستخدم غير مشترك أو محظور أو غادر القناة
-                unsubscribed.append(channel)
-            else:
-                # في حالة أخطاء أخرى، نفترض عدم الاشتراك للأمان
-                logger.error(f"Error checking subscription for user {user_id} in channel {channel['channel_id']}: {e}")
-                unsubscribed.append(channel)
-        except Exception as e:
-            logger.error(f"Unexpected error checking subscription for user {user_id} in channel {channel['channel_id']}: {e}")
+        except telebot.apihelper.ApiTelegramException as exc:
+            # الوصف قد يحوي معرّفات؛ النوع وحده في السجل، والحالة «غير معروفة».
+            logger.warning("Subscription check API error: %s", type(exc).__name__)
+            continue
+        except Exception as exc:  # noqa: BLE001 - لا منح عند أي خطأ غير متوقع
+            logger.error("Subscription check failed: %s", type(exc).__name__)
+            continue
+        verified += 1
+        if not _member_is_subscribed(member):
             unsubscribed.append(channel)
-    
-    return not unsubscribed, unsubscribed
+
+    if unsubscribed:
+        return False, unsubscribed
+    if verified != len(required_channels):
+        return False, []  # تعذّر التحقق من قناة واحدة على الأقل
+    return True, []
 
 
 def list_videos(bot, message, edit_message=None, parent_id=None):

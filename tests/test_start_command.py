@@ -2,7 +2,8 @@
 
 في الجروب يجب ألا تُرسَل لوحة الرد (main_menu) ولا قائمة الاشتراك (أسماء القنوات)
 لكل الأعضاء؛ يُرسَل شرح مختصر وزر يفتح الخاص، وكل إرسال مستقل. أي فشل في قاعدة
-البيانات أو فحص الاشتراك أو ``get_me`` لا يمنع رسالة الرد الظاهرة.
+البيانات أو فحص الاشتراك لا يمنح دعوة الخاص (fail closed): رسالة «تعذّر التحقق»
+مع زر إعادة محاولة، وفشل ``get_me`` لا يمنع رسالة الرد الظاهرة.
 
 كل شيء أوفلاين: ``support`` يحجب HTTP وقاعدة البيانات.
 """
@@ -94,6 +95,20 @@ class StartTest(support.OfflineTestCase):
         self._sub = helpers.check_subscription
         self.addCleanup(setattr, helpers, "check_subscription", self._sub)
         helpers.check_subscription = lambda bot, user_id: (True, [])
+        # فحص الاشتراك الحقيقي يقرأ القنوات المطلوبة في globals helpers: لا قنوات
+        # مطلوبة => (True, []) بلا خطأ قاعدة، فلا يحوّل fail-closed ترحيب الخاص إلى
+        # «تعذّر التحقق». الاختبار الذي يريد فشل الفحص يبدّل helpers.check_subscription.
+        self._channels = helpers.fetch_admin_required_channels
+        self.addCleanup(setattr, helpers, "fetch_admin_required_channels", self._channels)
+        helpers.fetch_admin_required_channels = lambda: []
+        # user_handlers استورد check_subscription بالاسم وقت التحميل، فتبديل
+        # helpers وحده لا يصل إليه. نوجّه الاسم المستورد إلى دالة helpers الحالية
+        # (وليس إلى سلوك ثابت) كي يبقى تبديل helpers.check_subscription في الاختبار
+        # فعّالاً، ويبقى مسار fail-closed الحقيقي في user_handlers مختبَراً.
+        self._check = user_handlers.check_subscription
+        self.addCleanup(setattr, user_handlers, "check_subscription", self._check)
+        user_handlers.check_subscription = (
+            lambda bot, user_id: helpers.check_subscription(bot, user_id))
 
     def registered_bot(self, bot):
         """يسجّل user_handlers على كائن الاختبار ضمن بيئة كاملة."""
@@ -214,7 +229,8 @@ class StartTest(support.OfflineTestCase):
         self.assertIn("أهلاً", text)
         self.assertIsInstance(kwargs["reply_markup"], types.ReplyKeyboardMarkup)
 
-    def test_private_start_survives_subscription_failure(self):
+    def test_private_start_fails_closed_on_subscription_error(self):
+        """فشل فحص الاشتراك لا يمنح دعوة الترحيب: رسالة «تعذّر التحقق» مع إعادة محاولة."""
         def boom(bot, user_id):
             raise RuntimeError("getChatMember down")
 
@@ -222,7 +238,10 @@ class StartTest(support.OfflineTestCase):
         bot = self.registered_bot(RecordingBot())
         replies = self.press_start(bot, chat_type="private")
         self.assertEqual(len(replies), 1)
-        self.assertIn("أهلاً", replies[0][0])
+        text, kwargs = replies[0]
+        self.assertIn("تعذّر التحقق", text)
+        self.assertNotIn("أهلاً", text)
+        self.assertIsNotNone(kwargs.get("reply_markup"))
 
     # --- تنظيف الجروب بعد ساعة ----------------------------------------------
 

@@ -56,15 +56,16 @@ def run_heal_archive(bot, chat_id, message_id):
         video_db_id = video['id']
         msg_id = video['message_id']
         channel_id = video['chat_id']
-        
+        forwarded = None
+
         try:
             # 2. إعادة توجيه الرسالة للأدمن لاستخراج البيانات الحقيقية
             forwarded = bot.forward_message(admin_id, channel_id, msg_id)
-            
+
             thumb_id = None
             content_type = 'DOCUMENT'
             new_file_id = None
-            
+
             if forwarded.video:
                 content_type = 'VIDEO'
                 new_file_id = forwarded.video.file_id
@@ -75,7 +76,7 @@ def run_heal_archive(bot, chat_id, message_id):
                 new_file_id = forwarded.document.file_id
                 if forwarded.document.thumb:
                     thumb_id = forwarded.document.thumb.file_id
-            
+
             # 3. تحديث قاعدة البيانات
             update_sql = """
                 UPDATE video_archive 
@@ -84,16 +85,17 @@ def run_heal_archive(bot, chat_id, message_id):
                     file_id = COALESCE(%s, file_id)
                 WHERE id = %s
             """
-            execute_query(update_sql, (thumb_id, content_type, new_file_id, video_db_id), commit=True)
-            
-            # حذف الرسالة الموجهة فوراً
-            try:
-                bot.delete_message(admin_id, forwarded.message_id)
-            except Exception:  # noqa: BLE001 - لا نُخفي BaseException
-                pass
-                
-            fixed_count += 1
-            
+            # النجاح لا يُحتسب إلا بنتيجة كتابة مؤكدة من طبقة القاعدة (True صريحة)؛
+            # execute_query يبتلع psycopg2.Error ويعيد False/None فلا يُحتسب نجاح.
+            write_ok = execute_query(
+                update_sql, (thumb_id, content_type, new_file_id, video_db_id), commit=True) is True
+
+            if write_ok:
+                fixed_count += 1
+            else:
+                failed_count += 1
+                logger.error(f"Database write not confirmed for video {video_db_id}")
+
         except ApiTelegramException as e:
             logger.error(f"Error healing video {video_db_id}: {e}")
             failed_count += 1
@@ -102,8 +104,15 @@ def run_heal_archive(bot, chat_id, message_id):
             if not sleep_after_429(e, time.sleep) and "flood" in str(e).lower():
                 time.sleep(35) 
         except Exception as e:
-            logger.error(f"Unexpected error: {e}")
+            logger.error(f"Unexpected error: {type(e).__name__}")
             failed_count += 1
+        finally:
+            # حذف الرسالة الموجهة دائماً إن أُنشئت: لا تبقى رسالة مؤقتة عند فشل القاعدة
+            if forwarded is not None:
+                try:
+                    bot.delete_message(admin_id, forwarded.message_id)
+                except Exception:  # noqa: BLE001 - لا نُخفي BaseException
+                    pass
 
         # 4. تحديث رسالة التقدم كل 10 فيديوهات
         if (i + 1) % 10 == 0 or (i + 1) == total:

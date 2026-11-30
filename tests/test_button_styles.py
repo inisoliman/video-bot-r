@@ -149,23 +149,23 @@ class UpgradeTypeSupportTest(unittest.TestCase):
     def test_inline_query_result_serialization_used_by_bot(self):
         from handlers.inline_handlers import create_inline_result
 
-        # دائماً document مع thumbnail_file_id إن وُجد (VIDEO_CONTENT_TYPE_INVALID fix)
         video = {"id": 7, "file_id": "BAACAgIAAxkBAAI", "caption": "cap",
                  "content_type": "VIDEO", "thumbnail_file_id": "THUMBID"}
         result = create_inline_result(video)
         self.assertIsNotNone(result)
-        payload = result.to_json()
-        self.assertIn('"document_file_id": "BAACAgIAAxkBAAI"', payload)
-        self.assertIn('"parse_mode": "HTML"', payload)
-        self.assertIn('"thumbnail_file_id": "THUMBID"', payload)
+        payload = result.to_dict()
+        self.assertEqual(payload["type"], "video")
+        self.assertEqual(payload["video_file_id"], "BAACAgIAAxkBAAI")
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertNotIn("thumbnail_file_id", payload)
 
-        # بدون thumbnail
-        video_no_thumb = {"id": 8, "file_id": "BAACAgIAAxkBAAJ", "caption": "cap2",
-                          "content_type": "DOCUMENT"}
-        doc = create_inline_result(video_no_thumb)
+        document = {"id": 8, "file_id": "BAACAgIAAxkBAAJ", "caption": "cap2",
+                    "content_type": "DOCUMENT"}
+        doc = create_inline_result(document)
         self.assertIsNotNone(doc)
-        self.assertIn('"document_file_id": "BAACAgIAAxkBAAJ"', doc.to_json())
-        self.assertNotIn("thumbnail_file_id", doc.to_json())
+        self.assertEqual(doc.to_dict()["type"], "document")
+        self.assertEqual(doc.to_dict()["document_file_id"], "BAACAgIAAxkBAAJ")
+        self.assertNotIn("thumbnail_file_id", doc.to_dict())
 
 
 if __name__ == "__main__":

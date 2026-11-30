@@ -10,12 +10,13 @@
 # قواعد صارمة:
 #   - لا تُسجَّل إلا الرسائل التي يرسلها البوت نفسه إلى group/supergroup.
 #   - رسائل الأعضاء والقنوات والخاص لا تُلمس إطلاقاً.
-#   - رسالة «المرساة» التي تحمل لوحة الرد تُستبدل قبل حذفها، فلا تختفي الأزرار.
+#   - رسالة «المرساة» التي تحمل لوحة الرد تبقى محمية، فلا يحذفها العامل.
 # ==============================================================================
 
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 import telebot
 from telebot.apihelper import ApiTelegramException
@@ -31,20 +32,11 @@ WORKER_INTERVAL_SECONDS = 30
 MAX_ATTEMPTS = 5
 PURGE_EVERY_SECONDS = 3600
 
-# مستخدمة من handlers/user_handlers: تعيد إرسال رسالة الترحيب بلوحة الرد.
-_anchor_sender = None
 # مستخدمة من webhook_bot: تقرأ مفتاح الإيقاف من bot_settings.
 _enabled_checker = None
 
 _worker = None
 _worker_lock = threading.Lock()
-
-
-def set_anchor_sender(sender):
-    """تسجيل دالة (bot, chat_id) -> Message تعيد إرسال رسالة الترحيب باللوحة."""
-    global _anchor_sender
-    _anchor_sender = sender if callable(sender) else None
-    return _anchor_sender
 
 
 def set_enabled_checker(checker):
@@ -58,10 +50,13 @@ def _feature_enabled():
     if _enabled_checker is None:
         return True
     try:
-        return bool(_enabled_checker())
-    except Exception as exc:  # noqa: BLE001 - الإعداد لا يوقف التنظيف
+        state = _enabled_checker()
+    except Exception as exc:  # noqa: BLE001 - نمنع الحذف عند عدم معرفة الإعداد
         logger.warning("Group cleanup setting unavailable: %s", type(exc).__name__)
-        return True
+        return False
+    if state is None:
+        return False
+    return bool(state)
 
 
 def _ttl_seconds():
@@ -82,17 +77,10 @@ class GroupCleanup:
     def __init__(self, bot):
         self.bot = bot
         self.ttl_seconds = _ttl_seconds()
-        self._enabled_checked_at = 0.0
-        self._enabled_value = True
 
     # --- التسجيل ---
     def _is_enabled(self):
-        now = time.monotonic()
-        if now - self._enabled_checked_at < 60:
-            return self._enabled_value
-        self._enabled_value = _feature_enabled()
-        self._enabled_checked_at = now
-        return self._enabled_value
+        return _feature_enabled()
 
     def record_sent(self, message):
         """تسجيل رسالة أرسلها البوت الآن؛ تتجاهل غير الجروبات بلا أي خطأ."""
@@ -115,7 +103,7 @@ class GroupCleanup:
                 "Group cleanup enqueue failed: %s", type(exc).__name__)
 
     def mark_anchor(self, chat_id, message_id):
-        """تثبيت رسالة الترحيب كمرساة تُستبدل ولا تُحذف بلا بديل."""
+        """تثبيت رسالة الترحيب كمرساة محمية وتحويل المراسي القديمة للحذف فقط."""
         try:
             db_manager.mark_group_message_anchor(
                 chat_id, message_id, self.ttl_seconds)
@@ -149,8 +137,20 @@ class GroupCleanupBot(telebot.TeleBot):
     def send_message(self, chat_id, text, *args, **kwargs):
         return self._record(super().send_message(chat_id, text, *args, **kwargs))
 
-    def reply_to(self, message, text, *args, **kwargs):
-        return self._record(super().reply_to(message, text, *args, **kwargs))
+    def copy_message(self, chat_id, from_chat_id, message_id, *args, **kwargs):
+        result = super().copy_message(
+            chat_id, from_chat_id, message_id, *args, **kwargs)
+        if self.cleanup is not None and result is not None:
+            try:
+                chat = self.get_chat(chat_id)
+                if getattr(chat, 'type', None) in GROUP_CHAT_TYPES:
+                    self.cleanup.record_sent(SimpleNamespace(
+                        message_id=getattr(result, 'message_id', None),
+                        chat=chat))
+            except Exception as exc:  # noqa: BLE001 - التسجيل لا يكسر النسخ
+                logger.warning(
+                    "Group cleanup copy record failed: %s", type(exc).__name__)
+        return result
 
     def send_video(self, chat_id, video, *args, **kwargs):
         return self._record(super().send_video(chat_id, video, *args, **kwargs))
@@ -214,11 +214,6 @@ class GroupCleanupWorker:
     def start(self):
         if self.is_alive():
             return self
-        try:
-            db_manager.requeue_stale_group_deletions()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Group cleanup resume failed: %s", type(exc).__name__)
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="group-cleanup", daemon=True)
@@ -232,14 +227,19 @@ class GroupCleanupWorker:
 
     def _run(self):
         while not self._stop.is_set():
-            try:
-                if _feature_enabled():
-                    self._process_due()
-                    self._purge_occasionally()
-            except Exception as exc:  # noqa: BLE001 - العامل لا يموت
-                logger.warning(
-                    "Group cleanup cycle failed: %s", type(exc).__name__)
+            self._run_once()
             self._stop.wait(WORKER_INTERVAL_SECONDS)
+
+    def _run_once(self):
+        try:
+            if _feature_enabled():
+                db_manager.normalize_group_anchors()
+                db_manager.requeue_stale_group_deletions(lease_seconds=300)
+                self._process_due()
+                self._purge_occasionally()
+        except Exception as exc:  # noqa: BLE001 - العامل لا يموت
+            logger.warning(
+                "Group cleanup cycle failed: %s", type(exc).__name__)
 
     def _purge_occasionally(self):
         now = time.monotonic()
@@ -249,45 +249,21 @@ class GroupCleanupWorker:
         db_manager.purge_finished_group_deletions()
 
     def _process_due(self):
-        rows = db_manager.claim_due_group_deletions()
+        rows = db_manager.claim_due_group_deletions(limit=25)
         for row in rows:
+            if not _feature_enabled():
+                return
             try:
+                # صف مرساة وصل رغم الاستبعاد الدفاعي: لا يحذف ولا ينهي التتبع.
                 if row.get('kind') == ANCHOR_KIND:
-                    self._replace_anchor(row)
-                else:
-                    self._delete(row)
+                    db_manager.normalize_group_anchors()
+                    continue
+                self._delete(row)
             except Exception as exc:  # noqa: BLE001 - صف واحد لا يوقف الدفعة
                 logger.warning(
                     "Group cleanup row %s failed: %s",
                     row.get('id'), type(exc).__name__)
                 self._retry_or_skip(row, exc)
-
-    def _replace_anchor(self, row):
-        """إرسال مرساة جديدة أولاً، ثم حذف القديمة: الأزرار لا تختفي أبداً."""
-        sender = _anchor_sender
-        if sender is None:
-            db_manager.finish_group_deletion(
-                row['id'], 'skipped', 'no anchor sender')
-            return
-        try:
-            sent = sender(self.bot, row['chat_id'])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Group anchor resend failed in %s: %s",
-                row['chat_id'], type(exc).__name__)
-            self._retry_or_skip(row, exc)
-            return
-        if sent is None or not getattr(sent, 'message_id', None):
-            self._retry_or_skip(row, RuntimeError("anchor send returned no message"))
-            return
-        try:
-            db_manager.mark_group_message_anchor(
-                row['chat_id'], sent.message_id, self.cleanup.ttl_seconds)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Group anchor reschedule failed: %s", type(exc).__name__)
-        # القديمة تُحذف الآن فقط، بعد أن أصبحت الجديدة موجودة فعلاً.
-        self._delete(row)
 
     def _delete(self, row):
         try:
@@ -296,7 +272,8 @@ class GroupCleanupWorker:
             description = str(getattr(exc, 'description', '') or '').lower()
             if getattr(exc, 'error_code', None) == 429:
                 db_manager.retry_group_deletion(
-                    row['id'], self._retry_after(exc), '429')
+                    row['id'], self._retry_after(exc), '429',
+                    claim_token=row.get('claim_token'))
                 return
             if any(marker in description for marker in (
                     'message to delete not found',
@@ -305,30 +282,33 @@ class GroupCleanupWorker:
                     'not enough rights',
                     'message_id_invalid')):
                 db_manager.finish_group_deletion(
-                    row['id'], 'skipped', description)
+                    row['id'], 'skipped', description,
+                    claim_token=row.get('claim_token'))
                 return
             self._retry_or_skip(row, exc)
         except Exception as exc:  # noqa: BLE001
             self._retry_or_skip(row, exc)
         else:
-            db_manager.finish_group_deletion(row['id'], 'done')
+            db_manager.finish_group_deletion(
+                row['id'], 'done', claim_token=row.get('claim_token'))
 
     @staticmethod
     def _retry_after(exc):
-        try:
-            return int(exc.result_json['parameters']['retry_after'])
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return 60
+        from handlers.telegram_rate_limit import retry_after_seconds
+        seconds = retry_after_seconds(exc)
+        return int(seconds) if seconds is not None else 60
 
     def _retry_or_skip(self, row, exc):
         attempts = int(row.get('attempts') or 0) + 1
         if attempts >= MAX_ATTEMPTS:
             db_manager.finish_group_deletion(
-                row['id'], 'skipped', type(exc).__name__)
+                row['id'], 'skipped', type(exc).__name__,
+                claim_token=row.get('claim_token'))
             return
         delay = min(300, 30 * attempts)
         db_manager.retry_group_deletion(
-            row['id'], delay, type(exc).__name__)
+            row['id'], delay, type(exc).__name__,
+            claim_token=row.get('claim_token'))
 
 
 def start_group_cleanup(cleanup):

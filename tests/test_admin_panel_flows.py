@@ -112,6 +112,8 @@ class FlowTestCase(support.OfflineTestCase):
         self.write_failure = False
         self.originals = {
             'read_state_row': getattr(self.flows, 'read_state_row', None),
+            # حارس البدء يقرأ بالقارئ الصارم (thumbnails/admin_flows): يُستبدل بالاسم نفسه
+            'read_state_row_strict': getattr(self.flows, 'read_state_row_strict', None),
             'set_user_state': getattr(self.flows, 'set_user_state', None),
             'clear_user_waiting_state': getattr(self.flows, 'clear_user_waiting_state', None),
         }
@@ -144,6 +146,7 @@ class FlowTestCase(support.OfflineTestCase):
             return True
 
         self.flows.read_state_row = reader
+        self.flows.read_state_row_strict = reader
         self.flows.set_user_state = writer
         self.flows.clear_user_waiting_state = clearer
 
@@ -330,13 +333,16 @@ class AdminFlowTest(FlowTestCase):
     # --- النقل/الحذف -------------------------------------------------------
     def test_move_requires_existing_ids_and_target(self):
         self.patch('count_existing_video_ids', lambda ids: 0)
+        original_categories = self.flows.fetch_admin_categories
+        self.addCleanup(setattr, self.flows, 'fetch_admin_categories', original_categories)
+        deterministic_categories = [{'id': 3, 'name': 'أفلام', 'parent_id': None}]
+        self.patch('fetch_admin_categories', lambda: deterministic_categories)
         self.enter(self.flows.ST_MOVE_IDS)
         self.flows.handle_flow_message(self.bot, ADMINS, self.text('99'))
         self.assertEqual(self.states, [])
         self.assertIn('لا يوجد فيديو', self.bot.last())
         moved = []
         self.patch('count_existing_video_ids', lambda ids: len(ids))
-        self.patch('fetch_admin_categories', lambda: [{'id': 3, 'name': 'أفلام', 'parent_id': None}])
         self.flows.handle_flow_message(self.bot, ADMINS, self.text('5, 6'))
         self.assertEqual(self.states[-1][1], self.flows.ST_MOVE_TARGET)
         self.enter(self.flows.ST_MOVE_TARGET, video_ids=[5, 6])
@@ -347,6 +353,7 @@ class AdminFlowTest(FlowTestCase):
         self.assertEqual(moved, [([5, 6], 3)])
         self.assertIn('تم نقل 1', self.bot.last())
         self.assertIn('لم يُنقل', self.bot.last())
+        self.assertEqual(self.flows.fetch_admin_categories(), deterministic_categories)
 
     def test_move_now_without_state_or_bad_target_is_refused(self):
         moved = []

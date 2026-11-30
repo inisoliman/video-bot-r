@@ -27,15 +27,46 @@ def _cpu_count() -> int:
     return multiprocessing.cpu_count() or 1
 
 
+# سقف صريح لعدد العمال: خدمة ويبهوك لا تستفيد من عمال كثيرين (كل عامل يضبط
+# الويبهوك ويستعلم طابور الحذف)، وزيادتها تستهلك ذاكرة/اتصالات بلا فائدة.
+MAX_WORKERS = 8
+
+
+def _parse_workers(raw):
+    """عدد العمال من WEB_CONCURRENCY: قيمة صحيحة موجبة أو فشل إقلاع صريح.
+
+    القيمة غير الصالحة/الصفرية/السالبة كانت تمر سابقاً إلى ``int()`` أو تُستبدل
+    بصمت بالافتراضي. هنا نفشل عند تحميل الإعداد (fail fast) برسالة واضحة بدل
+    تشغيل عدد عمال غير مقصود.
+    """
+    text = (raw or "").strip() if isinstance(raw, str) else ("" if raw is None else str(raw).strip())
+    if not text:
+        return min(2, _cpu_count())
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"WEB_CONCURRENCY must be a positive integer between 1 and {MAX_WORKERS}, got {text!r}"
+        )
+    if value < 1:
+        raise ValueError(
+            f"WEB_CONCURRENCY must be a positive integer between 1 and {MAX_WORKERS}, got {value}"
+        )
+    if value > MAX_WORKERS:
+        raise ValueError(
+            f"WEB_CONCURRENCY must be <= {MAX_WORKERS}, got {value}"
+        )
+    return value
+
+
 # ---------------------------------------------------------------------------
 # الإعدادات الأساسية
 # ---------------------------------------------------------------------------
 bind = f"0.0.0.0:{os.getenv('PORT', '8000')}"
 
-# 2 عامل افتراضياً (قابل للتجاوز بـ WEB_CONCURRENCY). القيمة القديمة كانت
-# ``min(4, cpu*2+1)`` وتتجاوز 2 على أجهزة بسيطة، بلا فائدة هنا.
-_workers_env = os.getenv('WEB_CONCURRENCY')
-workers = (_workers_env and int(_workers_env)) or min(2, _cpu_count())
+# عاملان افتراضياً (قابل للتجاوز بـ WEB_CONCURRENCY بحد أقصى MAX_WORKERS). القيمة
+# القديمة كانت ``min(4, cpu*2+1)`` وتتجاوز 2 على أجهزة بسيطة، بلا فائدة هنا.
+workers = _parse_workers(os.getenv('WEB_CONCURRENCY'))
 
 # لا تحميل مسبق: انظر الشرح أعلاه (fork-safety لتجمع القاعدة وخيوط التنظيف).
 preload_app = False
@@ -96,23 +127,45 @@ def pre_fork(server, worker):
 
 
 def post_fork(server, worker):
-    """تهيئة البوت داخل كل عامل بعد الانقسام.
+    """تهيئة البوت داخل كل عامل بعد الانقسام — فشلها يُسقط العامل صراحةً.
 
     init_bot يتحقق/يبني هيكل قاعدة البيانات، يسجّل المعالجات، يضبط الويبهوك
     (idempotent) ويبدأ عمّال التنظيف الدائمين. يُستدعى بعد الانقسام فقط لأن
     الوحدة لا تستدعيه تحت import (كما هو حال `python webhook_bot.py` الكلاسيكي).
+
+    السياسة المعتمدة: **فشل قاتل** (fatal abort) لا استمرار أعمى. سابقاً كان
+    يُسجَّل تحذير فقط، فيبقى العامل يخدم بلا معالجات مسجّلة ويعلن نجاحاً وهمياً.
+    الآن:
+      * ``init_bot()`` أعاد False (فشل المخطط أو تسجيل المعالجات) أو رفع استثناءً
+        => لا سجل نجاح، ولا التزام صامت، ويُرفع الاستثناء نفسه بعد تسجيل نوعه
+        فقط، فيتلاشى العامل ويفشل الإقلاع بدل خدمة ناقصة.
+    الشفاء بالطريقة نفسها: كون الفشل قاتلاً فلا يُنتظر «إعادة محاولة على العامل
+    نفسه»؛ يصلح المشغّل الإعداد/القاعدة ثم يعيد Gunicorn إنشاء العامل، ويُعاد
+    الاستدعاء من الصفر بلا حارس ``_BOT_INIT_DONE`` قديم (العامل جديد).
     """
     server.log.info(f"Worker {worker.pid} spawned")
     try:
         import webhook_bot
+    except Exception as exc:  # noqa: BLE001 - نوع الاستثناء وحده في السجل
+        server.log.critical(
+            f"Worker {worker.pid}: importing webhook_bot failed: {type(exc).__name__}; aborting worker")
+        raise
 
-        if not webhook_bot.init_bot():
-            server.log.warning(
-                f"Worker {worker.pid}: init_bot reported an incomplete startup")
-    except Exception as exc:  # noqa: BLE001 - لا نُسقط العامل بفشل التهيئة
+    try:
+        ready = webhook_bot.init_bot()
+    except Exception as exc:  # noqa: BLE001 - نُسقط العامل بفشل التهيئة
         # لا نسجّل رسالة الاستثناء الخام (قد تحتوي قيم إعداد)
-        server.log.warning(
-            f"Worker {worker.pid}: init_bot failed: {type(exc).__name__}")
+        server.log.critical(
+            f"Worker {worker.pid}: init_bot failed: {type(exc).__name__}; aborting worker")
+        raise
+
+    if not ready:
+        detail = webhook_bot.app.config.get("READY_DETAIL") or "init_bot returned False"
+        error = RuntimeError(f"init_bot did not complete for worker {worker.pid}: {detail}")
+        server.log.critical(f"Worker {worker.pid}: {detail}; aborting worker")
+        raise error
+
+    server.log.info(f"Worker {worker.pid}: bot initialized and ready")
 
 
 def worker_abort(worker):

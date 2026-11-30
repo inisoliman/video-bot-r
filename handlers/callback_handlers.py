@@ -1,7 +1,7 @@
 # handlers/callback_handlers.py
 
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup
 import html
 import logging
 import threading
@@ -32,7 +32,6 @@ except ImportError:  # الصور المصغرة غير مسجّلة: أزرار
     thumbnail_flows = None
 from .helpers import create_hierarchical_category_keyboard
 from update_metadata import run_update_and_report_progress
-from state_manager import States
 
 logger = logging.getLogger(__name__)
 
@@ -125,9 +124,19 @@ def register(bot, admin_ids):
                 if not video:
                     bot.send_message(chat_id, "لا توجد فيديوهات في قاعدة البيانات حالياً.")
                     return
-                increment_video_view_count(video['id'])
-                add_to_history(user_id, video['id'])
-                bot.copy_message(chat_id, video['chat_id'], video['message_id'])
+                # الإرسال أولاً: لا عدّ مشاهدات/سجل من مصدر محذوف (فشل النسخ لا يحسب)
+                copied = bot.copy_message(chat_id, video['chat_id'], video['message_id'])
+                if copied is None:
+                    bot.send_message(chat_id, "❌ تعذّر إرسال الفيديو حالياً. حاول مرة أخرى.")
+                    return
+                # المقاييس بعد نجاح النسخ فقط، وفشلها لا يُعلن خطأ للمستخدم ولا يُعاد
+                for label, record in (("view", lambda: increment_video_view_count(video['id'])),
+                                      ("history", lambda: add_to_history(user_id, video['id']))):
+                    try:
+                        record()
+                    except Exception as exc:
+                        logger.warning("Random video %s update failed: %s", label,
+                                       type(exc).__name__)
                 rating = helpers.safe_reply_markup(
                     helpers.create_video_action_keyboard, video['id'], user_id)
                 bot.send_message(chat_id, "ما رأيك بهذا الفيديو؟ يمكنك تقييمه:",
@@ -159,6 +168,20 @@ def register(bot, admin_ids):
 
             # 2. فرض التحقق قبل تنفيذ أي إجراء
             if action != "check_subscription" and not is_subscribed:
+                if not unsub_channels:
+                    # (False, []) تعني «تعذّر التحقق» لا «لا قنوات»: لا ادعاء بعدم الاشتراك
+                    retry = InlineKeyboardMarkup(row_width=1)
+                    retry.add(inline_button("🔄 إعادة محاولة التحقق 🟢", STYLE_SUCCESS,
+                                            callback_data="check_subscription"))
+                    retry_msg = ("⚠️ <b>تعذّر التحقق من الاشتراك الآن</b>\n\n"
+                                 "لم نتمكن من قراءة قنوات الاشتراك أو تأكيد عضويتك. "
+                                 "أعد المحاولة بعد قليل.")
+                    try:
+                        bot.edit_message_text(retry_msg, call.message.chat.id,
+                                              call.message.message_id, reply_markup=retry)
+                    except telebot.apihelper.ApiTelegramException:
+                        bot.send_message(call.message.chat.id, retry_msg, reply_markup=retry)
+                    return
                 markup = InlineKeyboardMarkup(row_width=1)
                 for channel in unsub_channels:
                     try:
@@ -202,6 +225,19 @@ def register(bot, admin_ids):
                                      reply_markup=helpers.main_menu(
                                          chat_type=getattr(call.message.chat, "type", "private")))
                 else:
+                    if not unsub_channels:
+                        # (False, []): تعذّر التحقق — لا نعرض «لم تشترك» بلا قنوات
+                        retry = InlineKeyboardMarkup(row_width=1)
+                        retry.add(inline_button("🔄 إعادة محاولة التحقق 🟢", STYLE_SUCCESS,
+                                                callback_data="check_subscription"))
+                        retry_msg = ("⚠️ <b>تعذّر التحقق من الاشتراك الآن</b>\n\n"
+                                     "لم نتمكن من تأكيد عضويتك في القنوات. أعد المحاولة بعد قليل.")
+                        try:
+                            bot.edit_message_text(retry_msg, call.message.chat.id,
+                                                  call.message.message_id, reply_markup=retry)
+                        except telebot.apihelper.ApiTelegramException:
+                            bot.send_message(call.message.chat.id, retry_msg, reply_markup=retry)
+                        return
                     # إعادة إنشاء رسالة الاشتراك مع القنوات التي لم يشترك فيها المستخدم
                     markup = InlineKeyboardMarkup(row_width=1)
                     for channel in unsub_channels:
@@ -244,11 +280,35 @@ def register(bot, admin_ids):
                     return
                 action_type, video_id = data[1], int(data[2])
 
+                try:
+                    if action_type == "remove":
+                        changed = remove_from_favorites(user_id, video_id)
+                    else:
+                        changed = add_to_favorites(user_id, video_id)
+                except Exception as exc:
+                    logger.error("Favorite %s failed for %s: %s", action_type, user_id,
+                                 type(exc).__name__)
+                    bot.answer_callback_query(
+                        call.id,
+                        "❌ تعذّر تحديث المفضلة (خطأ في قاعدة البيانات). حاول مرة أخرى.",
+                        show_alert=True)
+                    return
+                if changed is False:
+                    # إزالة عنصر غير موجود/إضافة موجود = لا تغيير فعلي: لا ادعاء نجاح
+                    if action_type == "remove":
+                        text = "ℹ️ الفيديو ليس في المفضلة أصلاً."
+                    else:
+                        text = "ℹ️ الفيديو موجود في المفضلة أصلاً."
+                    bot.answer_callback_query(call.id, text)
+                    return
+                if changed is not True:
+                    logger.warning("Favorite %s unconfirmed for %s", action_type, user_id)
+                    bot.answer_callback_query(
+                        call.id, "⚠️ لم يتأكد تحديث المفضلة. حاول مرة أخرى.", show_alert=True)
+                    return
                 if action_type == "remove":
-                    remove_from_favorites(user_id, video_id)
                     text = "💔 تم إزالة الفيديو من المفضلة."
                 else:
-                    add_to_favorites(user_id, video_id)
                     text = "💖 تم إضافة الفيديو إلى المفضلة بنجاح!"
 
                 new_keyboard = helpers.safe_reply_markup(
@@ -365,6 +425,7 @@ def register(bot, admin_ids):
                     return
 
                 query = query_data['query']
+                safe_query = html.escape(str(query))   # الوضع الافتراضي HTML: لا صدى خام
                 kwargs = {'query': query, 'page': page}
 
                 if filter_type == 'quality':
@@ -375,13 +436,13 @@ def register(bot, admin_ids):
                 videos, total_count = search_videos(**kwargs)
 
                 if not videos:
-                    bot.edit_message_text(f"❌ لا توجد نتائج للبحث المتقدم عن \"{query}\".", call.message.chat.id, call.message.message_id)
+                    bot.edit_message_text(f"❌ لا توجد نتائج للبحث المتقدم عن \"{safe_query}\".", call.message.chat.id, call.message.message_id)
                     return
 
                 action_prefix = f"adv_search::{filter_type}"
                 context_id = filter_value
                 keyboard = helpers.create_paginated_keyboard(videos, total_count, page, action_prefix, context_id)
-                bot.edit_message_text(f"🔍 <b>نتائج البحث المتقدم عن</b> \"<code>{html.escape(str(query))}</code>\":", call.message.chat.id, call.message.message_id, reply_markup=keyboard)
+                bot.edit_message_text(f"🔍 <b>نتائج البحث المتقدم عن</b> \"<code>{safe_query}</code>\":", call.message.chat.id, call.message.message_id, reply_markup=keyboard)
 
             elif action == "search_scope":
                 if len(data) < 2:
