@@ -309,8 +309,8 @@ def register(bot, channel_id, admin_ids):
         لوحة الرد (main_menu) ترسل للجروب بدون زر web_app، وكل إرسال مستقل حتى لا
         يوقف فشلُ الأول الثاني.
 
-        رسالة الترحيب تحمل لوحة الرد وتبقى مرساة محمية لكل مجموعة؛ لا يعيد
-        عامل التنظيف إرسالها دورياً. الحذف التلقائي لبقية رسائل البوت خيار
+        رسالة الترحيب تحمل لوحة الرد وتدخل التنظيف مثل بقية الردود؛ لا يعيد
+        عامل التنظيف إرسالها دورياً. الحذف التلقائي لرسائل البوت خيار
         أدمن (افتراضياً مفعّل) ويُقرأ من bot_settings.
         """
         chat = getattr(message, "chat", None)
@@ -325,7 +325,7 @@ def register(bot, channel_id, admin_ids):
         group_username = str(getattr(chat, "username", "") or "")
         title = html_escape(str(getattr(chat, "title", "") or "المحادثة الخاصة"))
         welcome_text = group_welcome_text(uname)
-        # رسالة الترحيب تحمل لوحة الرد وتبقى محمية لكل مجموعة.
+        # رسالة الترحيب تحمل لوحة الرد وتُحذف في الموعد المعتاد.
         welcome_msg = safe_reply(message, welcome_text, parse_mode="HTML",
                                  reply_markup=main_menu(uname, chat_type=chat_type))
         # رسالة الزر الخاص تدخل التنظيف العادي بعد المدة نفسها.
@@ -334,10 +334,9 @@ def register(bot, channel_id, admin_ids):
         if markup is not None:
             private_btn_msg = safe_reply(message, f"▶️ اضغط الزر أدناه للانتقال إلى الخاص مع {title}:",
                        reply_markup=markup)
-        # رسالة الترحيب هي «المرساة»: تبقى محمية لكل مجموعة، بينما تُحذف بقية
-        # رسائل البوت تلقائياً عند الإرسال (GroupCleanupBot). لا يرسل العامل
-        # ترحيباً جديداً بلا تفاعل.
-        if chat_id and welcome_msg and group_menu_autodelete_enabled():
+        # mark_anchor متوافق مع الاسم القديم، ويجدول الآن حذف الترحيب فقط.
+        if (chat_type in ('group', 'supergroup') and chat_id and welcome_msg
+                and group_menu_autodelete_enabled()):
             cleanup = getattr(bot, "cleanup", None)
             if cleanup is not None and hasattr(cleanup, "mark_anchor"):
                 cleanup.mark_anchor(chat_id, welcome_msg.message_id)
@@ -553,6 +552,10 @@ def register(bot, channel_id, admin_ids):
             logger.error(f"Random video {video_id} was not confirmed by Telegram")
             bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")
             return
+
+        cleanup = getattr(bot, 'cleanup', None)
+        if callable(getattr(cleanup, 'delete_request', None)):
+            cleanup.delete_request(message)
 
         # بعد نجاح الإرسال: القياسات «بأفضل جهد» معزولة — فشلها لا يُعلن فشل
         # الإرسال ولا يدفع لإعادة إرسال الوسائط (النوع فقط في السجل).

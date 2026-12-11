@@ -97,14 +97,17 @@ def register(bot, admin_ids):
                 "لا! يمكنك البحث في أي محادثة بدون إضافتي كعضو"
             )
             
-            bot.send_message(
+            sent = bot.send_message(
                 message.chat.id,
                 help_text,
                 parse_mode="HTML"
             )
+            cleanup = getattr(bot, 'cleanup', None)
+            if sent is not None and callable(getattr(cleanup, 'delete_request', None)):
+                cleanup.delete_request(message)
             
             # الحذف بعد ساعة يتم عبر طابور group_message_cleanup الدائم.
-            # لا تُحذف رسالة العضو التي أرسلت الأمر: الطابور يسجّل رسائل البوت فقط.
+            # رسالة الأمر تُحذف بعد نجاح الرد في الجروب فقط.
             
         except Exception as e:
             logger.error(f"Error in handle_search_help: {e}", exc_info=True)

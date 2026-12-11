@@ -293,10 +293,12 @@ covered by the offline suite:
     replies with the same button and opens the Mini App inside that group. `web_app`
     buttons stay private-only, and a directly opened Mini App cannot read chat messages.
 19. Group menu cleanup (default **on**): send `/start` in the test group, then confirm via
-    admin panel → «👥 رسائل الجروب» that the switch shows `✅ مفعّل`. After the hour the
-    welcome/menu/private-button messages are removed and one quiet welcome message is sent
-    again so the bottom reply keyboard stays visible. Turn the switch to `⏸️ متوقف` and
-    confirm a new `/start` leaves the menu messages in place (no hourly deletion).
+    admin panel → «👥 رسائل الجروب» that the switch shows `✅ مفعّل`. Commands and reply-keyboard
+    requests disappear after their response arrives, without a quoted command remaining.
+    The bot needs permission to delete members' messages. Welcome/menu replies expire after
+    an hour (or `GROUP_MESSAGE_TTL_MINUTES`); videos, documents and copied archive media
+    expire after three hours. No periodic welcome is sent. Private chats remain untouched.
+    Turn the switch off and confirm new requests and replies remain in place.
 
 ### Admin panel notes and limitations
 - Admin input flows (broadcast, category, channel, move/delete, Mini App setting/IP,
@@ -316,11 +318,13 @@ covered by the offline suite:
   Telegram/PostgreSQL in the offline suite; steps 9–17 above are the verification path.
 - «👥 رسائل الجروب» stores `group_menu_autodelete_enabled` in `bot_settings` (`true` by
   default). Turning the switch off also cancels pending cleanup rows, so older scheduled
-  messages are not deleted after a restart. Cleanup claims only ordinary bot-message rows
+  messages are not deleted after a restart. Cleanup claims ordinary message rows
   with a lease and ownership token; it never sends a periodic welcome. The latest
-  `/start` welcome is kept as one protected anchor per chat, while older anchors become
-  delete-only. Legacy anchors are normalized on every enabled cycle without sending
-  anything; a failed normalization is retried on the next cycle.
+  `/start` welcome now expires normally. Legacy protected welcomes are converted to
+  ordinary cleanup at their original deadline on each enabled cycle without sending
+  anything; a failed conversion is retried on the next cycle. Command deletion failures
+  enter the durable queue, respecting Telegram's `retry_after` on 429. Old untracked
+  requests cannot be discovered automatically; existing media deadlines are unchanged.
   Unknown or unavailable settings use a strict database read and fail closed. The full
   Arabic workflow and audit are in
   [`docs/group-cleanup-workflow-ar.md`](docs/group-cleanup-workflow-ar.md).

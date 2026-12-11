@@ -148,6 +148,13 @@ class StatefulCleanupQueue:
                     row['claim_token'] = None
         return True
 
+    def retire_group_message_anchors(self):
+        for row in self.rows.values():
+            if (row['chat_id'] < 0 and row['kind'] == 'anchor'
+                    and row['status'] in ('pending', 'deleting', 'protected')):
+                row.update(kind='message', status='pending', claim_token=None)
+        return True
+
     def mark_group_message_anchor(self, chat_id, message_id, delay_seconds):
         for row in self.rows.values():
             if row['chat_id'] == chat_id and row['message_id'] == message_id:
@@ -339,6 +346,13 @@ class StatefulCleanupDb:
                            claimed_at=None, claim_token=None, last_error=None)
         return True
 
+    def retire_group_message_anchors(self):
+        for row in self.rows:
+            if (row['chat_id'] < 0 and row['kind'] == 'anchor'
+                    and row['status'] in ('pending', 'deleting', 'protected')):
+                row.update(kind='message', status='pending', claim_token=None)
+        return True
+
     def requeue_stale_group_deletions(self, lease_seconds=300):
         return True
 
@@ -422,7 +436,7 @@ class GroupCleanupBotTest(support.OfflineTestCase):
         bot.cleanup = _cleanup(enabled)
         return bot
 
-    def test_real_welcome_enqueue_then_mark_promotes_pending_to_protected(self):
+    def test_real_welcome_enqueue_then_mark_keeps_normal_cleanup(self):
         bot = self._bot(True)
         fake = SimpleNamespace(message_id=7,
                                chat=SimpleNamespace(type="group", id=GROUP_CHAT_ID))
@@ -436,11 +450,11 @@ class GroupCleanupBotTest(support.OfflineTestCase):
             self.assertEqual((row['kind'], row['status']), ('message', 'pending'))
             bot.cleanup.mark_anchor(GROUP_CHAT_ID, fake.message_id)
             row = db.rows[0]
-            self.assertEqual((row['kind'], row['status']), ('anchor', 'protected'))
+            self.assertEqual((row['kind'], row['status']), ('message', 'pending'))
         finally:
             db_manager.get_db_connection = original
 
-    def test_real_welcome_survives_worker_cycles_and_older_anchor_is_deleted(self):
+    def test_real_welcome_and_legacy_anchor_are_deleted_without_resending(self):
         bot = self._bot(True)
         newer = SimpleNamespace(message_id=8,
                                 chat=SimpleNamespace(type="group", id=GROUP_CHAT_ID))
@@ -458,25 +472,26 @@ class GroupCleanupBotTest(support.OfflineTestCase):
                 bot.send_message(GROUP_CHAT_ID, "مرحباً")
             bot.cleanup.mark_anchor(GROUP_CHAT_ID, newer.message_id)
             rows = {row['message_id']: row for row in db.rows}
-            self.assertEqual((rows[8]['kind'], rows[8]['status']), ('anchor', 'protected'))
-            self.assertEqual((rows[7]['kind'], rows[7]['status']), ('message', 'pending'))
+            self.assertEqual((rows[8]['kind'], rows[8]['status']), ('message', 'pending'))
+            self.assertEqual((rows[7]['kind'], rows[7]['status']), ('anchor', 'protected'))
 
             cleanup = _cleanup(True)
             cleanup.bot = RecordBot()
             worker = GroupCleanupWorker(cleanup)
             with mock.patch.multiple(
                     db_manager,
-                    normalize_group_anchors=db.normalize_group_anchors,
+                    retire_group_message_anchors=db.retire_group_message_anchors,
                     requeue_stale_group_deletions=db.requeue_stale_group_deletions,
                     claim_due_group_deletions=db.claim_due_group_deletions,
                     finish_group_deletion=db.finish_group_deletion,
                     purge_finished_group_deletions=db.purge_finished_group_deletions):
                 worker._run_once()
                 worker._run_once()
-            self.assertEqual(cleanup.bot.deletes, [(GROUP_CHAT_ID, older.message_id)])
+            self.assertEqual(cleanup.bot.deletes, [(GROUP_CHAT_ID, older.message_id),
+                                                 (GROUP_CHAT_ID, newer.message_id)])
             self.assertEqual(cleanup.bot.sent, [])
             rows = {row['message_id']: row for row in db.rows}
-            self.assertEqual((rows[8]['kind'], rows[8]['status']), ('anchor', 'protected'))
+            self.assertEqual((rows[8]['kind'], rows[8]['status']), ('message', 'done'))
         finally:
             db_manager.get_db_connection = original
 
@@ -562,9 +577,9 @@ class GroupCleanupBotTest(support.OfflineTestCase):
             bot.send_message(GROUP_CHAT_ID, "مرحباً")
             q.assert_not_called()
 
-    def test_anchor_marking_is_delegated_to_atomic_database_rotation(self):
+    def test_anchor_marking_now_uses_ordinary_message_cleanup(self):
         cleanup = _cleanup(True)
-        with mock.patch.object(db_manager, "mark_group_message_anchor",
+        with mock.patch.object(db_manager, "enqueue_group_message_deletion",
                                return_value=True) as mark:
             cleanup.mark_anchor(GROUP_CHAT_ID, 9001)
         mark.assert_called_once_with(GROUP_CHAT_ID, 9001, TTL)
@@ -593,14 +608,14 @@ class GroupCleanupBotTest(support.OfflineTestCase):
 class AnchorProtectionTest(support.OfflineTestCase):
     """المرساة محمية: العامل لا يحذفها ولا يرسل ترحيباً تلقائياً."""
 
-    def test_due_anchor_is_protected_without_sending_or_deleting(self):
+    def test_unexpected_anchor_is_retired_before_normal_claim_without_sending(self):
         bot = RecordBot()
         cleanup = _cleanup(True)
         cleanup.bot = bot
         worker = GroupCleanupWorker(cleanup)
         with mock.patch.object(db_manager, "claim_due_group_deletions",
                                return_value=[_due_row(42, "anchor")]), \
-             mock.patch.object(db_manager, "normalize_group_anchors") as normalize, \
+             mock.patch.object(db_manager, "retire_group_message_anchors") as normalize, \
              mock.patch.object(db_manager, "finish_group_deletion") as finish:
             worker._process_due()
         normalize.assert_called_once_with()
@@ -635,11 +650,11 @@ class StatefulQueueTest(support.OfflineTestCase):
             retry_group_deletion=queue.retry_group_deletion,
             finish_group_deletion=queue.finish_group_deletion,
             enqueue_group_message_deletion=queue.enqueue_group_message_deletion,
-            normalize_group_anchors=queue.normalize_group_anchors,
+            retire_group_message_anchors=queue.retire_group_message_anchors,
             mark_group_message_anchor=queue.mark_group_message_anchor,
         )
 
-    def test_three_cycles_and_restart_protect_newest_and_delete_older_anchor(self):
+    def test_three_cycles_and_restart_delete_all_legacy_anchors_once(self):
         queue = StatefulCleanupQueue([
             {'id': 1, 'chat_id': GROUP_CHAT_ID, 'message_id': 41,
              'kind': 'anchor', 'status': 'pending', 'attempts': 0,
@@ -656,13 +671,13 @@ class StatefulQueueTest(support.OfflineTestCase):
             worker._run_once()
             restarted = self._worker(queue, bot)
             restarted._run_once()
-        self.assertEqual(bot.deletes, [(GROUP_CHAT_ID, 41)])
+        self.assertEqual(bot.deletes, [(GROUP_CHAT_ID, 41), (GROUP_CHAT_ID, 42)])
         self.assertEqual(queue.rows[1]['status'], 'done')
         self.assertEqual(queue.rows[1]['kind'], 'message')
-        self.assertEqual(queue.rows[2]['status'], 'protected')
-        self.assertEqual(queue.rows[2]['kind'], 'anchor')
+        self.assertEqual(queue.rows[2]['status'], 'done')
+        self.assertEqual(queue.rows[2]['kind'], 'message')
 
-    def test_normalization_failure_recovers_next_cycle_without_deleting_anchors(self):
+    def test_retirement_failure_recovers_next_cycle_without_resending(self):
         queue = StatefulCleanupQueue([
             {'id': 1, 'chat_id': GROUP_CHAT_ID, 'message_id': 41,
              'kind': 'anchor', 'status': 'pending', 'attempts': 0,
@@ -673,7 +688,7 @@ class StatefulQueueTest(support.OfflineTestCase):
         ])
         bot = RecordBot()
         worker = self._worker(queue, bot)
-        original_normalize = queue.normalize_group_anchors
+        original_normalize = queue.retire_group_message_anchors
         calls = []
 
         def normalize_with_one_failure():
@@ -682,14 +697,14 @@ class StatefulQueueTest(support.OfflineTestCase):
                 raise RuntimeError('db down')
             return original_normalize()
 
-        with mock.patch.object(queue, 'normalize_group_anchors',
+        with mock.patch.object(queue, 'retire_group_message_anchors',
                                side_effect=normalize_with_one_failure), \
              self._patch_queue(queue):
             worker._run_once()
             self.assertEqual(bot.deletes, [])
             worker._run_once()
-        self.assertEqual(bot.deletes, [(GROUP_CHAT_ID, 41)])
-        self.assertEqual(queue.rows[2]['status'], 'protected')
+        self.assertEqual(bot.deletes, [(GROUP_CHAT_ID, 41), (GROUP_CHAT_ID, 42)])
+        self.assertEqual(queue.rows[2]['status'], 'done')
 
     def test_disabled_then_enabled_keeps_cancelled_ordinary_rows_cancelled(self):
         queue = StatefulCleanupQueue([
@@ -806,7 +821,7 @@ class ResumeOnStartTest(support.OfflineTestCase):
 
     def test_start_requeues_stale_rows(self):
         worker = GroupCleanupWorker(_cleanup(True))
-        with mock.patch.object(db_manager, "normalize_group_anchors"), \
+        with mock.patch.object(db_manager, "retire_group_message_anchors"), \
              mock.patch.object(db_manager, "requeue_stale_group_deletions") as requeue:
             try:
                 worker.start()

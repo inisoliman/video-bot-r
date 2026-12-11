@@ -129,11 +129,12 @@ except ValueError as e:
 # --- إعداد Flask والBot ---
 app = Flask(__name__)
 # GroupCleanupBot يسجّل كل رسالة يرسلها البوت إلى الجروبات في طابور حذف دائم
-# (group_message_cleanup)، فلا تضيع المواعيد عند إعادة التشغيل ولا تلمس رسائل الأعضاء.
+# (group_message_cleanup)، فلا تضيع المواعيد عند إعادة التشغيل؛ أوامر الأعضاء
+# في الجروبات تُحذف بعد وصول الرد فقط، والخاص لا يُلمس.
 from group_cleanup import GroupCleanup, GroupCleanupBot, set_enabled_checker, start_group_cleanup
 bot = GroupCleanupBot(BOT_TOKEN, parse_mode='HTML')
 bot.cleanup = GroupCleanup(bot)
-# رسالة الترحيب تحمل لوحةReply وتبقى مرساة محمية لكل مجموعة. العامل ينظّف
+# رسالة الترحيب تحمل لوحةReply وتدخل التنظيف المعتاد. العامل ينظّف
 # بقية رسائل البوت فقط ولا يعيد إرسال ترحيب دورياً.
 from handlers.group_settings import group_menu_autodelete_state
 set_enabled_checker(group_menu_autodelete_state)

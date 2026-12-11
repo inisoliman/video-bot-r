@@ -8,12 +8,13 @@
 #   يستأنف من الطابور بعد أي إعادة تشغيل.
 #
 # قواعد صارمة:
-#   - لا تُسجَّل إلا الرسائل التي يرسلها البوت نفسه إلى group/supergroup.
-#   - رسائل الأعضاء والقنوات والخاص لا تُلمس إطلاقاً.
-#   - رسالة «المرساة» التي تحمل لوحة الرد تبقى محمية، فلا يحذفها العامل.
+#   - الحذف في group/supergroup فقط؛ الخاص والقنوات لا تُلمس.
+#   - أوامر الأعضاء وأزرار القائمة فقط تُحذف بعد وصول نتيجة البوت.
+#   - الفيديوهات تبقى ثلاث ساعات، وبقية ردود البوت ساعة افتراضياً.
 # ==============================================================================
 
 import logging
+import math
 import threading
 import time
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 GROUP_CHAT_TYPES = frozenset({'group', 'supergroup'})
 ANCHOR_KIND = 'anchor'
 DEFAULT_TTL_MINUTES = 60
+VIDEO_TTL_SECONDS = 3 * 60 * 60
 WORKER_INTERVAL_SECONDS = 30
 MAX_ATTEMPTS = 5
 PURGE_EVERY_SECONDS = 3600
@@ -71,6 +73,11 @@ def _ttl_seconds():
     return max(60, minutes * 60)
 
 
+def _menu_label(text):
+    # نفس نص الزر قبل/بعد إضافة الدوائر الملوّنة.
+    return ' '.join(text.translate(str.maketrans('', '', '🟢🔴🟡🔵🟣🟠️')).split())
+
+
 class GroupCleanup:
     """يسجّل رسائل البوت في الجروبات ويشغّل عامل الحذف الدائم."""
 
@@ -96,27 +103,77 @@ class GroupCleanup:
         if not self._is_enabled():
             return
         try:
+            ttl = (VIDEO_TTL_SECONDS if getattr(message, 'content_type', None)
+                   in ('video', 'document') else self.ttl_seconds)
             db_manager.enqueue_group_message_deletion(
-                chat_id, message_id, self.ttl_seconds)
+                chat_id, message_id, ttl)
         except Exception as exc:  # noqa: BLE001 - لا نكسر الإرسال أبداً
             logger.warning(
                 "Group cleanup enqueue failed: %s", type(exc).__name__)
 
     def mark_anchor(self, chat_id, message_id):
-        """تثبيت رسالة الترحيب كمرساة محمية وتحويل المراسي القديمة للحذف فقط."""
+        """توافق مع /start القديم: الترحيب الآن رسالة عادية قابلة للتنظيف."""
+        if not isinstance(chat_id, int) or chat_id >= 0 or not self._is_enabled():
+            return
         try:
-            db_manager.mark_group_message_anchor(
+            db_manager.enqueue_group_message_deletion(
                 chat_id, message_id, self.ttl_seconds)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Group cleanup anchor mark failed: %s", type(exc).__name__)
 
+    def is_group_request(self, message):
+        """لا نحذف حديث الأعضاء أو أوامر موجّهة لبوت آخر."""
+        if getattr(getattr(message, 'chat', None), 'type', None) not in GROUP_CHAT_TYPES:
+            return False
+        if not self._is_enabled():
+            return False
+        text = (getattr(message, 'text', None) or '').strip()
+        if text.startswith('/'):
+            return self._is_bot_command(text)
+        from handlers.helpers import main_menu
+        return any(_menu_label(text) == _menu_label(button['text'])
+                   for row in main_menu(chat_type='group').keyboard for button in row)
+
+    def _is_bot_command(self, text):
+        from handlers.user_handlers import REGISTERED_COMMANDS
+        command, _, target = text.split()[0][1:].partition('@')
+        if command not in REGISTERED_COMMANDS | {'search_help'}:
+            return False
+        if not target:
+            return True
+        try:
+            return target.lower() == self.bot.user.username.lower()
+        except Exception as exc:
+            logger.warning('Group command identity unavailable: %s', type(exc).__name__)
+            return False
+
+    def delete_request(self, message):
+        """يُستدعى بعد إرسال مؤكد؛ فشل الحذف لا يُسقط النتيجة ويُحفظ لإعادة المحاولة."""
+        if getattr(message, '_group_cleanup_requested', False):
+            return
+        if not self.is_group_request(message):
+            return
+        message._group_cleanup_requested = True
+        delay = 0
+        try:
+            if self.bot.delete_message(message.chat.id, message.message_id) is True:
+                return
+        except Exception as exc:  # الحذف أفضل جهد؛ العامل يتولى إعادة المحاولة.
+            from handlers.telegram_rate_limit import retry_after_seconds
+            delay = math.ceil(retry_after_seconds(exc) or 0)
+            logger.warning('Group command deletion deferred: %s', type(exc).__name__)
+        try:
+            db_manager.enqueue_group_message_deletion(
+                message.chat.id, message.message_id, delay)
+        except Exception as exc:
+            logger.warning('Group command enqueue failed: %s', type(exc).__name__)
+
 
 class GroupCleanupBot(telebot.TeleBot):
     """TeleBot يسجّل كل رسالة يرسلها إلى جروب في طابور الحذف.
 
-    لا يلمس رسائل الأعضاء: التسجيل يحدث فقط بعد إرسال البوت نفسه، ومن كائن
-    الرسالة العائد من Telegram (فيه chat.type).
+    الخاص لا يدخل الطابور، وحذف أمر العضو يحدث بعد وصول الرد فقط.
     """
 
     cleanup = None
@@ -137,6 +194,15 @@ class GroupCleanupBot(telebot.TeleBot):
     def send_message(self, chat_id, text, *args, **kwargs):
         return self._record(super().send_message(chat_id, text, *args, **kwargs))
 
+    def reply_to(self, message, text, **kwargs):
+        if self.cleanup is None or not self.cleanup.is_group_request(message):
+            return super().reply_to(message, text, **kwargs)
+        # لا نترك اقتباس الأمر المحذوف، ولا نربط الرد الثاني برسالة حُذفت بالفعل.
+        sent = self.send_message(message.chat.id, text, **kwargs)
+        if type(getattr(sent, 'message_id', None)) is int and sent.message_id > 0:
+            self.cleanup.delete_request(message)
+        return sent
+
     def copy_message(self, chat_id, from_chat_id, message_id, *args, **kwargs):
         result = super().copy_message(
             chat_id, from_chat_id, message_id, *args, **kwargs)
@@ -146,7 +212,7 @@ class GroupCleanupBot(telebot.TeleBot):
                 if getattr(chat, 'type', None) in GROUP_CHAT_TYPES:
                     self.cleanup.record_sent(SimpleNamespace(
                         message_id=getattr(result, 'message_id', None),
-                        chat=chat))
+                        chat=chat, content_type='video'))
             except Exception as exc:  # noqa: BLE001 - التسجيل لا يكسر النسخ
                 logger.warning(
                     "Group cleanup copy record failed: %s", type(exc).__name__)
@@ -233,7 +299,7 @@ class GroupCleanupWorker:
     def _run_once(self):
         try:
             if _feature_enabled():
-                db_manager.normalize_group_anchors()
+                db_manager.retire_group_message_anchors()
                 db_manager.requeue_stale_group_deletions(lease_seconds=300)
                 self._process_due()
                 self._purge_occasionally()
@@ -256,7 +322,7 @@ class GroupCleanupWorker:
             try:
                 # صف مرساة وصل رغم الاستبعاد الدفاعي: لا يحذف ولا ينهي التتبع.
                 if row.get('kind') == ANCHOR_KIND:
-                    db_manager.normalize_group_anchors()
+                    db_manager.retire_group_message_anchors()
                     continue
                 self._delete(row)
             except Exception as exc:  # noqa: BLE001 - صف واحد لا يوقف الدفعة

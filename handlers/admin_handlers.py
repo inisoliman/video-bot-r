@@ -193,7 +193,7 @@ def build_admin_panel():
     keyboard.add(disabled_button("╭─ 👥 رسائل الجروب ─╮", STYLE_PRIMARY))
     autodelete = group_menu_autodelete_enabled()
     keyboard.add(inline_button(
-        f"🧹 حذف رسائل القائمة (مع الإبقاء على لوحة الرد): {'✅ مفعّل' if autodelete else '⏸️ متوقف'}",
+        f"🧹 حذف رسائل القائمة (الفيديوهات 3 ساعات): {'✅ مفعّل' if autodelete else '⏸️ متوقف'}",
         STYLE_SUCCESS if autodelete else STYLE_DANGER,
         callback_data="admin::toggle_group_autodelete"), row_width=1)
 
@@ -239,7 +239,7 @@ def send_admin_panel(bot, chat_id):
 
 
 def toggle_group_menu_autodelete(bot, call):
-    """قلب إعداد حذف رسائل الجروب بعد ساعة وتحديث اللوحة في مكانها."""
+    """قلب إعداد تنظيف الجروبات فقط وتحديث اللوحة في مكانها."""
     enabled = not group_menu_autodelete_enabled()
     if not set_group_menu_autodelete(enabled):
         bot.answer_callback_query(
@@ -259,7 +259,7 @@ def toggle_group_menu_autodelete(bot, call):
             return False
     bot.answer_callback_query(
         call.id,
-        "✅ سيتم حذف رسائل القائمة مع الإبقاء على لوحة الرد." if enabled
+        "✅ تنظيف الجروبات مفعّل: الأوامر بعد الرد، والفيديوهات بعد 3 ساعات." if enabled
         else "⏸️ تم إيقاف الحذف التلقائي؛ ستبقى الرسائل ولوحة الرد.")
     try:
         bot.edit_message_reply_markup(

@@ -2065,6 +2065,20 @@ def mark_group_message_anchor(chat_id, message_id, delay_seconds):
     return True
 
 
+def retire_group_message_anchors():
+    """إدخال الترحيب المحمي سابقاً في التنظيف دون إحياء الصفوف المنتهية.
+
+    يحتفظ بموعده الأصلي؛ التحويل لا يرسل رسالة ولا يمدد المدة مع كل دورة.
+    """
+    return execute_query_strict("""
+        UPDATE group_message_cleanup
+        SET kind = 'message', status = 'pending',
+            claimed_at = NULL, claim_token = NULL, last_error = NULL
+        WHERE chat_id < 0 AND kind = 'anchor'
+          AND status IN ('pending', 'deleting', 'protected')
+    """, commit=True)
+
+
 def normalize_group_anchors():
     """توحيد المراسي النشطة لكل محادثة دون resurrect أو إرسال رسالة.
 
