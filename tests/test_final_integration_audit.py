@@ -29,6 +29,7 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import quote
@@ -535,12 +536,12 @@ class DirectDbCleanupTest(support.OfflineTestCase):
 
     def _patch_sync_threads(self):
         """تشغيل هدف الخلفية داخل الطلب نفسه (بلا خيط حقيقي ولا نوم)."""
-        class SyncThread:
+        real_thread = threading.Thread
+
+        class SyncThread(real_thread):
             def __init__(self, target=None, args=(), kwargs=None, daemon=None):
-                self._target = target
-                self._args = args
-                self._kwargs = kwargs or {}
-                self.daemon = daemon
+                # Timer calls threading.Thread.__init__ too while this patch is active.
+                real_thread.__init__(self, target=target, args=args, kwargs=kwargs or {}, daemon=daemon)
 
             def start(self):
                 self._target(*self._args, **self._kwargs)

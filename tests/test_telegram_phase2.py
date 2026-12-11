@@ -18,6 +18,7 @@ import importlib
 import json
 import sys as _sys
 import unittest
+from unittest import mock
 
 BOT_TOKEN = "123456:SECRET-BOT-TOKEN"
 APP_URL = "https://example.onrender.com"
@@ -101,6 +102,8 @@ class AllowedUpdatesBase(support.OfflineTestCase):
     def setUp(self):
         super().setUp()
         self.module = fresh_module(**(self.env_values or {}))
+        self.enterContext(mock.patch.object(self.module, 'start_season_worker'))
+        self.enterContext(mock.patch.object(self.module, 'start_follow_worker'))
         self.bot = support.FakeBot()
         self.module.bot = self.bot
         self.client = self.module.app.test_client()

@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 # ملاحظة: requirements.txt هو مصدر الحقيقة للإنتاج (يقرأه build.sh و Render).
 # هذه القائمة تُحدَّث بالتوازي معه؛ أي تثبيت فعلي يمر على requirements.txt.
 dependencies = [
-    "PyTelegramBotAPI (==4.37.1)",
+    "PyTelegramBotAPI (==4.38.0)",
     "psycopg2-binary (==2.9.11)",
     "pymediainfo (==7.0.1)",
     "Flask (==3.1.2)",

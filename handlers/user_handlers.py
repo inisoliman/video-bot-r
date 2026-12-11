@@ -548,7 +548,7 @@ def register(bot, channel_id, admin_ids):
             logger.error(f"Error sending random video {video_id}: {type(e).__name__}")
             bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")
             return
-        if not sent:
+        if type(getattr(sent, 'message_id', None)) is not int or sent.message_id <= 0:
             # نتيجة غير مؤكدة (None/False): لا إرسال مؤكد ⇒ لا عدّاد ولا سجل
             logger.error(f"Random video {video_id} was not confirmed by Telegram")
             bot.reply_to(message, "عذراً، حدث خطأ أثناء محاولة إرسال هذا الفيديو.")

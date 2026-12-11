@@ -96,7 +96,12 @@ EXPECTED_SCHEMA = {
         'user_id': 'BIGINT',
         'video_id': 'INTEGER REFERENCES video_archive(id) ON DELETE CASCADE',
         'last_watched': 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+        'confirmed_sent_at': 'TIMESTAMPTZ',
         '_UNIQUE_CONSTRAINT': 'UNIQUE(user_id, video_id)'
+    },
+    'user_delivery_preferences': {
+        'user_id': 'BIGINT PRIMARY KEY',
+        'quality': 'TEXT NOT NULL'
     },
     'video_comments': {
         'id': 'SERIAL PRIMARY KEY',
@@ -273,7 +278,8 @@ def import_legacy_comment_history(cursor):
 
 def _existing_columns(cursor, table_name):
     """أعمدة الجدول الحقيقية من information_schema (set قد يكون فارغاً إن تعذّرت القراءة)."""
-    _render_and_execute(cursor, "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+    _render_and_execute(cursor, "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = %s",
                         (table_name,))
     rows = cursor.fetchall() or []
     columns = set()
@@ -314,9 +320,15 @@ def _run_additive_schema(cursor):
     ثم الفهرس الفريد، ثم استيراد التاريخ القديم. أي خطأ يرفع للمستدعي لـ rollback ذري.
     """
     for table_name, columns in EXPECTED_SCHEMA.items():
+        primary_name, primary_definition = next(
+            (name, definition) for name, definition in columns.items() if 'PRIMARY KEY' in definition)
         cursor.execute(
-            "CREATE TABLE IF NOT EXISTS " + quote_identifier(table_name) + " (id SERIAL PRIMARY KEY)"
+            "CREATE TABLE IF NOT EXISTS " + quote_identifier(table_name)
+            + " (" + quote_identifier(primary_name) + " " + primary_definition + ")"
         )
+
+    # All referenced parent tables must exist before any foreign-key column is added.
+    for table_name, columns in EXPECTED_SCHEMA.items():
         logger.info("Checking table: %s", table_name)
 
         existing = _existing_columns(cursor, table_name)
@@ -338,7 +350,7 @@ def _run_additive_schema(cursor):
             constraint_name = f"{table_name}_unique_constraint"
             cursor.execute("""
                 SELECT 1 FROM information_schema.table_constraints
-                WHERE table_name = %s AND constraint_name = %s
+                WHERE table_schema = current_schema() AND table_name = %s AND constraint_name = %s
             """, (table_name, constraint_name))
             if cursor.fetchone() is None:
                 logger.info("Adding UNIQUE constraint to %s", table_name)
@@ -357,6 +369,14 @@ def _run_additive_schema(cursor):
     for object_name, statement in _group_cleanup_schema_statements():
         cursor.execute(statement)
         logger.info("Group cleanup schema ensured: %s", object_name)
+
+    from season_queue import SCHEMA as season_schema
+    for statement in season_schema:
+        cursor.execute(statement)
+
+    from series_follow import SCHEMA as follow_schema
+    for statement in follow_schema:
+        cursor.execute(statement)
 
     ensure_thread_legacy_unique_index(cursor)
     return import_legacy_comment_history(cursor)
@@ -553,6 +573,24 @@ def search_videos(query, page=0, category_id=None, quality=None, status=None):
     _set_cached_search(cache_key, result)
     
     return result
+
+def get_series_videos(video_id):
+    """Read the seed and its series strictly, without search pagination.
+
+    Keep category and language edition separate to avoid mixing unrelated copies.
+    Season/episode validation and quality selection happen in season_delivery.
+    """
+    return execute_query_strict("""
+        SELECT v.* FROM video_archive v
+        JOIN video_archive seed ON seed.id = %s
+        WHERE LOWER(BTRIM(v.metadata->>'series_name')) =
+              LOWER(BTRIM(seed.metadata->>'series_name'))
+          AND v.category_id IS NOT DISTINCT FROM seed.category_id
+          AND COALESCE(v.metadata->>'status', '') =
+              COALESCE(seed.metadata->>'status', '')
+        ORDER BY v.id DESC
+    """, (video_id,), fetch="all")
+
 
 def add_video(message_id, caption, chat_id, file_name, file_id, metadata, grouping_key=None, category_id=None, thumbnail_file_id=None, content_type='VIDEO'):
     """إضافة فيديو جديد للأرشيف مع البيانات الكاملة"""
@@ -1073,12 +1111,48 @@ def get_user_favorites(user_id, page=0):
     return videos, row_count(total)
 
 def add_to_history(user_id, video_id):
+    """Record only confirmed delivery; legacy history stays unconfirmed until resent."""
     query = """
-        INSERT INTO user_history (user_id, video_id, last_watched) 
-        VALUES (%s, %s, CURRENT_TIMESTAMP)
-        ON CONFLICT (user_id, video_id) DO UPDATE SET last_watched = CURRENT_TIMESTAMP
+        INSERT INTO user_history (user_id, video_id, last_watched, confirmed_sent_at)
+        VALUES (%s, %s, CURRENT_TIMESTAMP, clock_timestamp())
+        ON CONFLICT (user_id, video_id) DO UPDATE SET
+            last_watched = CURRENT_TIMESTAMP, confirmed_sent_at = EXCLUDED.confirmed_sent_at
     """
     return execute_query(query, (user_id, video_id), commit=True)
+
+
+def get_last_confirmed_episode(user_id, video_ids):
+    """Return the latest confirmed send in an already validated season/edition."""
+    return execute_query_strict("""
+        SELECT video_id, confirmed_sent_at FROM (
+            SELECT video_id, confirmed_sent_at FROM user_history
+            WHERE user_id = %s AND video_id = ANY(%s) AND confirmed_sent_at IS NOT NULL
+            UNION ALL
+            SELECT i.video_id, i.confirmed_at FROM season_delivery_items i
+            JOIN season_delivery_jobs j ON j.id = i.job_id
+            WHERE j.user_id = %s AND i.video_id = ANY(%s) AND i.status = 'sent'
+              AND i.confirmed_at IS NOT NULL
+        ) receipts ORDER BY confirmed_sent_at DESC, video_id DESC LIMIT 1
+    """, (user_id, list(video_ids), user_id, list(video_ids)), fetch="one")
+
+
+def get_delivery_quality(user_id):
+    """Read the user's explicit quality preference, failing closed on DB errors."""
+    preference = execute_query_strict(
+        "SELECT quality FROM user_delivery_preferences WHERE user_id = %s",
+        (user_id,), fetch="one")
+    return preference['quality'] if preference else None
+
+
+def set_delivery_quality(user_id, quality):
+    """Save an explicit preference, or remove it when quality is None."""
+    if quality is None:
+        return execute_query_strict("DELETE FROM user_delivery_preferences WHERE user_id = %s",
+                                    (user_id,), commit=True)
+    return execute_query_strict("""
+        INSERT INTO user_delivery_preferences (user_id, quality) VALUES (%s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET quality = EXCLUDED.quality
+    """, (user_id, quality), commit=True)
 
 def get_user_history(user_id, page=0):
     offset = page * VIDEOS_PER_PAGE
@@ -1095,7 +1169,8 @@ def get_user_history(user_id, page=0):
 
 # جداول بيانات المستخدم التي تُحذف مع حسابه: قائمة مغلقة ثابتة (لا مدخلات خارجية).
 # التعليقات والأرشيف وتاريخ المحادثات سجلات تاريخية ولا تُوسَّع إليها هذه القائمة.
-_BOT_USER_DATA_TABLES = ('user_states', 'user_favorites', 'user_history', 'video_ratings')
+_BOT_USER_DATA_TABLES = ('user_states', 'user_favorites', 'user_history', 'video_ratings',
+                       'user_delivery_preferences', 'series_follows')
 
 
 # --- دالة حذف المشترك (لحل خطأ البث 403) ---

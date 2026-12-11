@@ -25,7 +25,7 @@ USER_ID = 424242
 # جداول بيانات المستخدم المحذوفة مع حسابه، وقائمة مغلقة عمداً: أي توسّع للحذف
 # (تعليقات/أرشيف/تاريخ محادثات) يجب أن يظهر هنا صراحةً.
 EXPECTED_DELETED_TABLES = ('user_states', 'user_favorites', 'user_history',
-                           'video_ratings', 'bot_users')
+                           'video_ratings', 'user_delivery_preferences', 'series_follows', 'bot_users')
 
 
 def forbidden_error(description='Forbidden: bot was blocked by the user'):
@@ -158,7 +158,8 @@ class DeleteBotUserAtomicityTest(DbAuditTestCase):
         self.real.delete_bot_user(USER_ID)
         deletes = [(statement, params) for statement, params in factory.connection.statements
                    if statement.upper().startswith('DELETE')]
-        self.assertEqual([params for _statement, params in deletes], [(USER_ID,)] * 5)
+        self.assertEqual([params for _statement, params in deletes],
+                         [(USER_ID,)] * len(EXPECTED_DELETED_TABLES))
         self.assertFalse([statement for statement, _params in deletes if str(USER_ID) in statement],
                          'معرّف المستخدم يجب أن يمرّ كمعامل %s لا كنص في العبارة')
 

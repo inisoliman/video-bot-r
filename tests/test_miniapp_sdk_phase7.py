@@ -87,7 +87,7 @@ MODERN_STUB = r"""
   // Failure switches default to off; tests flip them after load (THROWING_SETUP).
   rec.fullscreenThrows = false; rec.hapticThrows = false;
   rec.homeThrows = false; rec.shareThrows = false;
-  rec.shareCalls = []; rec.linkCalls = [];
+  rec.shareCalls = []; rec.linkCalls = []; rec.shareResult = true;
   rec.events = {};
   function fire(name, payload) {
     var list = rec.events[name] || [];
@@ -121,7 +121,7 @@ MODERN_STUB = r"""
       if (rec.shareThrows) throw new Error("share refused");
       rec.shareCalls.push(messageId);
       if (typeof callback === "function") {
-        try { callback(true); } catch (e) {}
+        try { callback(rec.shareResult); } catch (e) {}
       }
     },
     openTelegramLink: function (url) { rec.linkCalls.push(url); },
@@ -333,6 +333,9 @@ class BrowserContract(unittest.TestCase):
             if target.path == PAGE_PATH + "/api/categories":
                 return route.fulfill(status=200, content_type="application/json",
                                      body='{"items":[]}')
+            if target.path == PAGE_PATH + "/api/share-message":
+                return route.fulfill(status=200, content_type="application/json",
+                                     body='{"prepared_message_id":"prepared-library-1"}')
             if target.path == PAGE_PATH + "/api/open-video":
                 posts.append(json.loads(request.post_data or "{}"))
                 if deliver == "ok":
@@ -590,17 +593,15 @@ class BrowserContract(unittest.TestCase):
 
     def test_share_uses_shareMessage_with_a_safe_app_url(self):
         page, errors, _gets, _posts = self.open_page(MODERN_STUB, MODERN_SHIM,
-                                                    url=PAGE_URL + HOSTILE_QUERY)
+                                                    url=PAGE_URL + HOSTILE_QUERY,
+                                                    init_data=True)
         page.locator("#shareBtn").click()
         page.wait_for_timeout(150)
         rec = self.rec(page)
         self.assertEqual(len(rec["shareCalls"]), 1)
         self.assertEqual(rec["linkCalls"], [])
         shared = rec["shareCalls"][0]
-        self.assertIsInstance(shared, str)
-        self.assertIn(PAGE_URL, shared)
-        for marker in HOSTILE_MARKERS:
-            self.assertNotIn(marker, shared)
+        self.assertEqual(shared, "prepared-library-1")
         self.assertIn("تمت مشاركة المكتبة", self.toast(page))
         self.assertEqual(rec["haptics"].count("notification:success"), 1)
         self.assertEqual(errors, [])
@@ -621,6 +622,19 @@ class BrowserContract(unittest.TestCase):
             self.assertNotIn(marker, link)
             self.assertNotIn(marker, target)
         self.assertNotIn(link, self.rec(page)["shareCalls"])
+
+    def test_share_cancellation_does_not_open_a_second_share_picker(self):
+        page, errors, _gets, _posts = self.open_page(MODERN_STUB, MODERN_SHIM,
+                                                     init_data=True)
+        page.evaluate("() => { window.__rec.shareResult = false; }")
+        page.locator("#shareBtn").click()
+        page.wait_for_timeout(150)
+        rec = self.rec(page)
+        self.assertEqual(len(rec["shareCalls"]), 1)
+        self.assertEqual(rec["linkCalls"], [])
+        self.assertEqual(self.toast(page), "أُلغيت المشاركة.")
+        self.assertNotIn("notification:success", rec["haptics"])
+        self.assertEqual(errors, [])
 
     def test_share_unsupported_is_truthful_and_leaks_nothing(self):
         page, errors, _gets, _posts = self.open_page(OLDER_STUB,

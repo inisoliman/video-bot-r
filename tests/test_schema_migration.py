@@ -19,6 +19,24 @@ def run_schema(fail_on=None, rows=None, rowcounts=None):
 
 
 class SchemaBootstrapTest(support.OfflineTestCase):
+    def test_all_base_tables_exist_before_foreign_keys_and_use_declared_primary_keys(self):
+        _outcome, conn = run_schema()
+        statements = conn.normalized()
+        base_creates = [i for i, statement in enumerate(statements)
+                        if statement.startswith('CREATE TABLE IF NOT EXISTS "')]
+        first_alter = next(i for i, statement in enumerate(statements) if statement.startswith('ALTER TABLE'))
+        self.assertLess(max(base_creates), first_alter)
+        for table, key in (('bot_users','user_id BIGINT'), ('bot_settings','setting_key TEXT'),
+                           ('user_states','user_id BIGINT'), ('required_channels','channel_id BIGINT')):
+            expected = f'CREATE TABLE IF NOT EXISTS "{table}" ("{key.split()[0]}" {key.split()[1]} PRIMARY KEY)'
+            self.assertIn(expected, statements)
+
+    def test_catalog_checks_are_scoped_to_the_active_schema(self):
+        _outcome, conn = run_schema()
+        checks = [sql for sql in conn.normalized() if 'information_schema.' in sql]
+        self.assertTrue(checks)
+        self.assertTrue(all('table_schema = current_schema()' in sql for sql in checks))
+
     def test_parent_before_child_and_single_commit(self):
         outcome, conn = run_schema(rowcounts={})
         original_index = conn.index_of("INSERT INTO video_comment_messages")

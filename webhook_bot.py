@@ -23,6 +23,8 @@ from telebot.types import Update
 from db_manager import verify_and_repair_schema
 from handlers import register_all_handlers
 from handlers.commands import publish_command_menu
+from handlers.season_worker import start_season_worker
+from handlers.follow_notifications import start_follow_worker
 from handlers import telegram_rate_limit as rate_limit
 from state_manager import state_manager
 from history_cleaner import start_history_cleanup
@@ -2065,6 +2067,14 @@ def init_bot():
     except Exception as e:
         logger.warning(f"⚠️ Group cleanup worker failed to start: {type(e).__name__}: {e}")
     
+    try:
+        start_season_worker(bot)
+        start_follow_worker(bot)
+    except Exception as error:
+        logger.error('Delivery worker failed to start: %s', type(error).__name__)
+        _set_ready_state('worker_error', 'delivery worker did not start')
+        return False
+
     _BOT_INIT_DONE = True
     _set_ready_state("ready")
     logger.info("🚀 Bot initialization completed!")

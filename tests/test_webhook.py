@@ -135,6 +135,8 @@ class WebhookTestBase(support.OfflineTestCase):
         self.captured = CapturedLogs()
         self.captured.__enter__()
         self.module = fresh_module(**(self.env_values or {}))
+        self.enterContext(mock.patch.object(self.module, 'start_season_worker'))
+        self.enterContext(mock.patch.object(self.module, 'start_follow_worker'))
         self.bot = support.FakeBot()
         self.module.bot = self.bot
         self.client = self.module.app.test_client()
@@ -511,6 +513,31 @@ class GenerationRouteTest(WebhookTestBase):
 
 
 class ReadyAndBootTest(WebhookTestBase):
+    def test_season_worker_starts_after_schema_and_handlers_only_once(self):
+        steps = []
+        self.module.verify_and_repair_schema = lambda: steps.append('schema')
+        self.module.register_all_handlers = lambda *a: steps.append('handlers')
+        self.module.start_history_cleanup = lambda: None
+        self.module.start_season_worker.side_effect = lambda bot: steps.append('season')
+        self.module.start_follow_worker.side_effect = lambda bot: steps.append('follow')
+        self.assertTrue(self.module.init_bot())
+        self.assertTrue(self.module.init_bot())
+        self.assertEqual(steps, ['schema', 'handlers', 'season', 'follow'])
+
+    def test_follow_worker_start_failure_does_not_claim_ready(self):
+        self.module.verify_and_repair_schema = lambda: None
+        self.module.register_all_handlers = lambda *a: None
+        self.module.start_follow_worker.side_effect = RuntimeError('thread failed')
+        self.assertFalse(self.module.init_bot())
+        self.assertEqual(self.client.get('/ready').status_code, 503)
+
+    def test_season_worker_start_failure_does_not_claim_ready(self):
+        self.module.verify_and_repair_schema = lambda: None
+        self.module.register_all_handlers = lambda *a: None
+        self.module.start_season_worker.side_effect = RuntimeError('thread failed')
+        self.assertFalse(self.module.init_bot())
+        self.assertEqual(self.client.get('/ready').status_code, 503)
+
     def test_ready_becomes_ready_after_init_bot(self):
         calls = []
         self.module.verify_and_repair_schema = lambda: calls.append("schema")
@@ -536,6 +563,8 @@ class ReadyAndBootTest(WebhookTestBase):
 
     def test_boot_drop_pending_only_when_explicitly_enabled(self):
         module = fresh_module(BASE=True, WEBHOOK_DROP_PENDING="1")
+        self.enterContext(mock.patch.object(module, 'start_season_worker'))
+        self.enterContext(mock.patch.object(module, 'start_follow_worker'))
         bot = support.FakeBot()
         module.bot = bot
         module.verify_and_repair_schema = lambda: None

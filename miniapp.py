@@ -402,9 +402,20 @@ header{position:sticky;top:0;z-index:5;background:var(--bg);
 .chips{display:flex;gap:8px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none;
   -webkit-overflow-scrolling:touch}
 .chips::-webkit-scrollbar{display:none}
-.chip{flex:0 0 auto;border:1px solid var(--line);background:var(--surface);
+.chip,.view-btn{flex:0 0 auto;border:1px solid var(--line);background:var(--surface);
   color:var(--text);border-radius:999px;padding:7px 13px;font-size:13px;cursor:pointer}
-.chip[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff}
+.chip[aria-pressed="true"],.view-btn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff}
+.view-switch{display:flex;gap:8px;margin-top:10px}
+.view-switch .view-btn{flex:1;font-family:inherit;min-height:40px}
+.series-detail{margin-bottom:16px}
+.series-detail h1{font-size:20px;line-height:1.5;overflow-wrap:anywhere;margin:12px 0 6px}
+.series-detail p{color:var(--muted);font-size:13px;line-height:1.6}
+.series-filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.series-filters label{font-size:13px;min-width:0;display:grid;gap:6px}
+.series-filters select{width:100%;min-width:0;min-height:44px;border:1px solid var(--line);
+  border-radius:10px;padding:8px;background:var(--surface);color:var(--text);font:inherit}
+button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.series-detail .btn{display:inline-block;min-height:40px}
 main{padding:12px 14px}
 .status{padding:26px 8px;text-align:center;color:var(--muted);font-size:15px}
 .grid{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -471,6 +482,10 @@ main{padding:12px 14px}
     <input id="q" type="search" inputmode="search" autocomplete="off" enterkeyhint="search"
            placeholder="ابحث عن فيلم أو مسلسل…" aria-label="بحث">
   </div>
+  <div class="view-switch" role="group" aria-label="عرض المكتبة">
+    <button class="view-btn" id="videosView" type="button" aria-pressed="true">الفيديوهات</button>
+    <button class="view-btn" id="seriesView" type="button" aria-pressed="false">المسلسلات</button>
+  </div>
   <div class="chips-wrap" id="chipsWrap">
     <div class="chips" id="chips" role="group" aria-label="التصنيفات">
       <button class="chip" type="button" data-cat="" aria-pressed="true">الكل</button>
@@ -483,6 +498,16 @@ main{padding:12px 14px}
     أعد الفتح من الشات لتصل بياناتك:</p>
     <button class="btn" id="relaunchBtn" type="button">📱 إعادة الفتح من الشات</button>
   </div>
+  <section id="seriesDetail" class="series-detail" aria-labelledby="seriesTitle" hidden>
+    <button class="btn" id="seriesBack" type="button">→ العودة للمسلسلات</button>
+    <h1 id="seriesTitle" tabindex="-1"></h1>
+    <p id="seriesSummary"></p>
+    <div class="series-filters" id="seriesFilters" hidden>
+      <label>الموسم<select id="seasonSelect"></select></label>
+      <label>الجودة<select id="qualitySelect"></select></label>
+    </div>
+    <p id="qualitySummary"></p>
+  </section>
   <div id="status" class="status" role="status" aria-live="polite">جارٍ التحميل…</div>
   <div id="grid" class="grid" hidden></div>
   <div class="pager" id="pager" hidden>
@@ -614,7 +639,8 @@ main{padding:12px 14px}
   var DEEP_LINK = __DEEP_LINK_JSON__;
   var PAGE_SIZE = __PAGE_SIZE__;
   var state = { query: "", category: "", page: 0, loading: false, inflight: 0,
-                favorites: {}, hasMore: false, opening: false };
+                favorites: {}, hasMore: false, opening: false,
+                view: "videos", series: null, seriesPage: 0, focusSeries: null };
   // أيقونة تشغيل U+25B6 مع مُحدِّد الصيغة U+FE0E حتى تُرسَم رمزاً لا إيموجي
   var OPEN_LABEL = "\\u25B6\\uFE0E فتح";
 
@@ -639,6 +665,8 @@ main{padding:12px 14px}
       retryEl = el("retry"), fullscreenBtn = el("fullscreenBtn"), shareBtn = el("shareBtn"),
       homeBtn = el("homeBtn"),
       relaunchBannerEl = el("relaunchBanner"), relaunchBtnEl = el("relaunchBtn");
+  var seriesDetailEl = el("seriesDetail"), seriesTitleEl = el("seriesTitle"),
+      seasonSelect = el("seasonSelect"), qualitySelect = el("qualitySelect");
 
   function text(value) { return value == null ? "" : String(value); }
 
@@ -737,8 +765,15 @@ main{padding:12px 14px}
     var meta = document.createElement("div");
     meta.className = "meta";
     var views = document.createElement("span");
-    views.textContent = "👁️ " + formatViews(item.views);
+    views.textContent = item.kind === "series"
+      ? item.season_count + " موسم · " + item.episode_count + " حلقة · " + item.quality_count + " جودة"
+      : (item.episode_number ? "الحلقة " + item.episode_number + " · " : "") + "👁️ " + formatViews(item.views);
     meta.appendChild(views);
+    if (item.kind === "series" && item.edition) {
+      var edition = document.createElement("span");
+      edition.textContent = text(item.edition);
+      meta.appendChild(edition);
+    }
     body.appendChild(meta);
 
     var actions = document.createElement("div");
@@ -747,26 +782,123 @@ main{padding:12px 14px}
     var openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "btn open";
-    openBtn.textContent = OPEN_LABEL;
-    openBtn.setAttribute("aria-label", "فتح الفيديو وإرساله إلى محادثتك");
-    openBtn.setAttribute("data-video-id", String(item.id));
-    openBtn.addEventListener("click", function () { openVideo(item, openBtn); });
+    openBtn.textContent = item.kind === "series" ? "المواسم والحلقات" : OPEN_LABEL;
+    openBtn.setAttribute("aria-label", item.kind === "series"
+      ? "عرض مواسم وحلقات " + text(item.title) : "فتح الفيديو وإرساله إلى محادثتك");
+    openBtn.setAttribute(item.kind === "series" ? "data-series-id" : "data-video-id", String(item.id));
+    openBtn.addEventListener("click", function () {
+      if (item.kind === "series") openSeries(item); else openVideo(item, openBtn);
+    });
     actions.appendChild(openBtn);
 
-    var favBtn = document.createElement("button");
-    favBtn.type = "button";
-    favBtn.className = "btn fav";
-    var key = favKey(item.id);
-    var on = !!state.favorites[key];
-    favBtn.setAttribute("aria-pressed", on ? "true" : "false");
-    favBtn.textContent = on ? "♥ مفضل" : "♡ مفضلة";
-    favBtn.addEventListener("click", function () { toggleFavorite(item.id, favBtn); });
-    actions.appendChild(favBtn);
+    if (item.kind !== "series") {
+      var favBtn = document.createElement("button");
+      favBtn.type = "button";
+      favBtn.className = "btn fav";
+      var key = favKey(item.id);
+      var on = !!state.favorites[key];
+      favBtn.setAttribute("aria-pressed", on ? "true" : "false");
+      favBtn.textContent = on ? "♥ مفضل" : "♡ مفضلة";
+      favBtn.addEventListener("click", function () { toggleFavorite(item.id, favBtn); });
+      actions.appendChild(favBtn);
+    }
 
     body.appendChild(actions);
     card.appendChild(body);
     return card;
   }
+
+  function syncSeriesView() {
+    seriesDetailEl.hidden = !state.series;
+    searchEl.parentElement.hidden = !!state.series;
+    chipsWrapEl.hidden = !!state.series;
+    el("videosView").setAttribute("aria-pressed", state.view === "videos" ? "true" : "false");
+    el("seriesView").setAttribute("aria-pressed", state.view === "series" ? "true" : "false");
+  }
+
+  function switchView(view) {
+    clearTimeout(debounceTimer);
+    state.query = searchEl.value.trim().slice(0, 80);
+    state.view = view;
+    state.series = null;
+    state.page = 0;
+    syncSeriesView();
+    loadLibrary();
+  }
+
+  function openSeries(item) {
+    if (!initData()) {
+      toast("افتح المكتبة داخل تيليجرام لعرض الحلقات، أو استخدم عرض الفيديوهات.");
+      return;
+    }
+    clearTimeout(debounceTimer);
+    state.seriesPage = state.page;
+    state.series = { id: item.id, season: null, quality: null };
+    state.page = 0;
+    seriesTitleEl.textContent = text(item.title);
+    el("seriesSummary").textContent = "";
+    el("qualitySummary").textContent = "";
+    el("seriesFilters").hidden = true;
+    syncSeriesView();
+    seriesTitleEl.focus();
+    loadLibrary();
+  }
+
+  function closeSeries() {
+    if (!state.series) return;
+    state.focusSeries = state.series.id;
+    state.series = null;
+    state.page = state.seriesPage;
+    syncSeriesView();
+    loadLibrary();
+  }
+
+  function addSelectOption(select, key, label) {
+    var option = document.createElement("option");
+    option.value = String(key);
+    option.textContent = label;
+    select.appendChild(option);
+  }
+
+  function renderSeriesDetail(payload) {
+    state.series.season = payload.selected_season;
+    state.series.quality = payload.selected_quality;
+    seriesTitleEl.textContent = text(payload.title);
+    el("seriesSummary").textContent = payload.seasons.length + " موسم في الأرشيف" +
+      (payload.edition ? " · " + text(payload.edition) : "");
+    seasonSelect.textContent = "";
+    qualitySelect.textContent = "";
+    payload.seasons.forEach(function (season) {
+      addSelectOption(seasonSelect, season.number, season.number ? "الموسم " + season.number : "جميع الحلقات");
+      if (season.number !== payload.selected_season) return;
+      season.qualities.forEach(function (quality) {
+        addSelectOption(qualitySelect, quality.name, (quality.name || "جودة غير محددة") +
+          " · " + quality.episode_count + " حلقة");
+        if (quality.name === payload.selected_quality) {
+          el("qualitySummary").textContent = quality.episode_count + " حلقة بهذه الجودة · " +
+            quality.missing_count + " ناقصة مقارنة ببقية جودات الأرشيف. الأعداد لا تثبت اكتمال الموسم.";
+        }
+      });
+    });
+    seasonSelect.value = String(payload.selected_season);
+    qualitySelect.value = payload.selected_quality;
+    el("seriesFilters").hidden = false;
+  }
+
+  el("videosView").addEventListener("click", function () { switchView("videos"); });
+  el("seriesView").addEventListener("click", function () { switchView("series"); });
+  el("seriesBack").addEventListener("click", closeSeries);
+  seasonSelect.addEventListener("change", function () {
+    state.series.season = Number(seasonSelect.value);
+    state.series.quality = null;
+    state.page = 0;
+    loadLibrary();
+  });
+  qualitySelect.addEventListener("change", function () {
+    state.series.quality = qualitySelect.value;
+    state.page = 0;
+    loadLibrary();
+  });
 
   function newRequestId() {
     try {
@@ -964,6 +1096,10 @@ main{padding:12px 14px}
     // أنها للمهمة الجارية قبل أن تلمس الشبكة أو حالة التحميل.
     var ticket = ++state.inflight;
     state.loading = true;
+    seasonSelect.disabled = true;
+    qualitySelect.disabled = true;
+    if (state.series) el("qualitySummary").textContent = "";
+    gridEl.setAttribute("aria-busy", "true");
     syncPager();
     setStatus("");
     pagerEl.hidden = true;
@@ -971,28 +1107,43 @@ main{padding:12px 14px}
     showSkeletons();
     // حجم الصفحة من الخادم دائماً (db_manager)؛ لا نرسل page_size من العميل
     var params = ["page=" + encodeURIComponent(state.page)];
-    if (state.query) params.push("query=" + encodeURIComponent(state.query));
-    if (state.category) params.push("category_id=" + encodeURIComponent(state.category));
-    fetch("__PREFIX__/api/library?" + params.join("&"),
-          { headers: { "Accept": "application/json" }, cache: "no-store" })
+    var endpoint = state.view === "series" ? "/series" : "/library";
+    var headers = { "Accept": "application/json" };
+    if (state.series) {
+      endpoint = "/series/" + encodeURIComponent(state.series.id);
+      headers["X-Telegram-Init-Data"] = initData();
+      if (state.series.season !== null) params.push("season=" + state.series.season);
+      if (state.series.quality !== null) params.push("quality=" + encodeURIComponent(state.series.quality));
+    } else {
+      if (state.query) params.push("query=" + encodeURIComponent(state.query));
+      if (state.category) params.push("category_id=" + encodeURIComponent(state.category));
+    }
+    fetch("__PREFIX__/api" + endpoint + "?" + params.join("&"),
+          { headers: headers, cache: "no-store" })
       .then(function (response) {
         if (ticket !== state.inflight) return null;
-        if (!response.ok) throw new Error("http");
+        if (!response.ok) throw new Error(String(response.status));
         return response.json();
       })
       .then(function (payload) {
         if (ticket !== state.inflight || !payload) return;
+        if (state.series) renderSeriesDetail(payload);
         var items = (payload && payload.items) || [];
         state.hasMore = !!(payload && payload.has_more);
         gridEl.textContent = "";
         if (!items.length) {
           gridEl.hidden = true;
-          setStatus(state.query ? "لا توجد نتائج مطابقة لبحثك."
-                                : "لا توجد فيديوهات في هذا التصنيف بعد.");
+          setStatus(state.query ? "لا توجد نتائج مطابقة لبحثك." : state.view === "series"
+            ? "لا توجد حلقات أو مسلسلات مطابقة في الأرشيف." : "لا توجد فيديوهات في هذا التصنيف بعد.");
         } else {
           setStatus("");
           gridEl.hidden = false;
           items.forEach(function (item) { gridEl.appendChild(makeCard(item)); });
+          if (state.focusSeries !== null) {
+            var restored = gridEl.querySelector('[data-series-id="' + state.focusSeries + '"]');
+            if (restored) restored.focus();
+            state.focusSeries = null;
+          }
         }
         pagerEl.hidden = items.length === 0 && state.page === 0;
         prevEl.disabled = state.page <= 0;
@@ -1000,11 +1151,14 @@ main{padding:12px 14px}
         pageLabelEl.textContent = "صفحة " + (state.page + 1);
         finishLoad(ticket);
       })
-      .catch(function () {
+      .catch(function (error) {
         if (ticket !== state.inflight) return;
         gridEl.hidden = true;
         pagerEl.hidden = true;
-        setStatus("تعذر تحميل المكتبة. تحقق من الاتصال ثم أعد المحاولة.");
+        setStatus(state.series && error.message === "401"
+          ? "انتهت صلاحية بيانات تيليجرام. أعد فتح المكتبة من محادثة البوت."
+          : state.series && error.message === "404" ? "لم يعد هذا المسلسل متاحاً. عُد إلى المسلسلات."
+          : "تعذر تحميل المكتبة. تحقق من الاتصال ثم أعد المحاولة.");
         retryEl.hidden = false;
         finishLoad(ticket);
       });
@@ -1014,6 +1168,9 @@ main{padding:12px 14px}
     // الطلب الأحدث وحده يُنزِل التحميل؛ بقاء حالة تحميل قديمة يجعل الأزرار ميتة
     if (ticket !== state.inflight) return;
     state.loading = false;
+    gridEl.setAttribute("aria-busy", "false");
+    seasonSelect.disabled = false;
+    qualitySelect.disabled = false;
     syncPager();
   }
 
@@ -1178,6 +1335,7 @@ main{padding:12px 14px}
   // زر الرجوع داخل تيليجرام: يُسجَّل مرة واحدة لكل كائن BackButton، ويُعرض حين يدعمه العميل
   var backButtonTarget = null;
   function backToPreviousApp() {
+    if (state.series) { closeSeries(); return; }
     if (!closeWebApp()) {
       try { window.history.back(); } catch (e) {}
     }
@@ -1242,6 +1400,42 @@ main{padding:12px 14px}
     return ("مكتبة الفيديو على تيليجرام" + (bot ? " " + bot : "")
             + (url ? " " + url : ""));
   }
+  function openTelegramShareLink(tg, url) {
+    if (!tg || typeof tg.openTelegramLink !== "function") return false;
+    try {
+      // بديل رسمي للعملاء الأقدم أو عندما لا تصل initData إلى WebApp.
+      var link = "http" + "s://t" + ".me/share/url?url=" + encodeURIComponent(url)
+                 + "&text=" + encodeURIComponent(shareText(""));
+      tg.openTelegramLink(link);
+      doneFeedback();
+      toast("فُتحت مشاركة المكتبة في تيليجرام.");
+      return true;
+    } catch (e) { return false; }
+  }
+  function sharePreparedMessage(tg, initData) {
+    return fetch("__PREFIX__/api/share-message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initData: initData })
+    }).then(function (response) {
+      if (!response.ok) throw new Error("share_prepare");
+      return response.json();
+    }).then(function (payload) {
+      var preparedId = payload && payload.prepared_message_id;
+      if (typeof preparedId !== "string" || !preparedId) throw new Error("share_prepare");
+      return new Promise(function (resolve, reject) {
+        try {
+          tg.shareMessage(preparedId, function (sent) {
+            if (sent === false) {
+              var cancelled = new Error("share_cancelled");
+              cancelled.userCancelled = true;
+              reject(cancelled);
+            } else resolve();
+          });
+        } catch (e) { reject(e); }
+      });
+    });
+  }
   function finishShare(error) {
     if (error) {
       failedFeedback();
@@ -1255,31 +1449,22 @@ main{padding:12px 14px}
     tapFeedback();
     var url = shareUrl();
     var tg = telegramApp();
-    if (tg && typeof tg.shareMessage === "function") {
-      try {
-        tg.shareMessage(shareText(url), function (sent) {
-          if (sent === false) {
-            failedFeedback();
-            toast("لم تُكتمل المشاركة من تيليجرام.");
-            return;
-          }
-          doneFeedback();
-          toast("تمت مشاركة المكتبة عبر تيليجرام.");
-        });
-        return;
-      } catch (e) {}          // ننتقل إلى المسار التالي بلا ادعاء نجاح
-    }
-    if (tg && typeof tg.openTelegramLink === "function") {
-      try {
-        // رمز مشاركة تيليجرام الرسمي (t.me) مجمّع، فلا يحتوي المصدر عنواناً خارجياً
-        var link = "http" + "s://t" + ".me/share/url?url=" + encodeURIComponent(url)
-                   + "&text=" + encodeURIComponent(shareText(""));
-        tg.openTelegramLink(link);
+    var data = signedInitData();
+    if (tg && typeof tg.shareMessage === "function" && data) {
+      sharePreparedMessage(tg, data).then(function () {
         doneFeedback();
-        toast("فُتحت مشاركة المكتبة في تيليجرام.");
-        return;
-      } catch (e) {}
+        toast("تمت مشاركة المكتبة عبر تيليجرام.");
+      }).catch(function (error) {
+        if (error && error.userCancelled) {
+          toast("أُلغيت المشاركة.");
+          return;
+        }
+        // فشل تجهيز الرسالة لا يعني فشل البديل العام.
+        if (!openTelegramShareLink(tg, url)) finishShare(true);
+      });
+      return;
     }
+    if (openTelegramShareLink(tg, url)) return;
     if (BOT_URL) {
       // بديل خارج SDK: رابط البوت العام (BOT_URL مصدره الإعداد لا الصفحة)
       window.open(BOT_URL, "_blank", "noopener");
@@ -1597,7 +1782,7 @@ def _deliver(bot, user_id, video, caption):
     if callable(copy) and source_message and source_chat:
         try:
             result = copy(user_id, int(source_chat), int(source_message))
-            if result is not None:
+            if type(getattr(result, 'message_id', None)) is int and result.message_id > 0:
                 return True
         except Exception as exc:  # noqa: BLE001
             # نسجّل النوع فقط: وصف الخطأ قد يحوي معرّفات أو تفاصيل مصادقة
@@ -1618,7 +1803,7 @@ def _deliver(bot, user_id, video, caption):
     if file_id and callable(sender):
         try:
             result = sender(user_id, file_id, caption=caption, parse_mode="HTML")
-            if result is not None:
+            if type(getattr(result, 'message_id', None)) is int and result.message_id > 0:
                 return True
         except api_errors as exc:
             logger.warning("Mini App file_id delivery failed: %s", type(exc).__name__)
@@ -1760,6 +1945,22 @@ def _require_init_data(payload):
     return user_id, None
 
 
+def _share_inline_result(url):
+    """إنشاء نتيجة Inline آمنة تحفظها Telegram قبل استدعاء shareMessage."""
+    from telebot import types
+
+    keyboard = types.InlineKeyboardMarkup(row_width=1)
+    keyboard.add(types.InlineKeyboardButton("📱 فتح مكتبة الفيديو", url=url))
+    return types.InlineQueryResultArticle(
+        id=f"miniapp-library-{int(_now())}",
+        title="مكتبة الفيديو",
+        description="مشاركة رابط مكتبة الفيديو",
+        input_message_content=types.InputTextMessageContent(
+            message_text=f"🎬 مكتبة الفيديو\n{url}"),
+        reply_markup=keyboard,
+    )
+
+
 def register_miniapp(app, bot=None, hourly_limit_provider=None):
     """تسجيل مسارات Mini App على تطبيق Flask القائم (إضافي بالكامل)."""
     if app is None:
@@ -1851,6 +2052,79 @@ def register_miniapp(app, bot=None, hourly_limit_provider=None):
             items.append({"id": row.get("id"), "name": str(name),
                           "count": int(row.get("count") or 0)})
         return _json({"items": items})
+
+    @app.route(f"{URL_PREFIX}/api/series", methods=["GET"])
+    @_read_only
+    def miniapp_series_list():
+        from miniapp_series import list_series
+        query = (request.args.get("query") or "").strip()[:MAX_QUERY_LENGTH]
+        category = request.args.get("category_id")
+        category_id = _int_value(category, default=None, minimum=1, maximum=2**31 - 1)
+        if category is not None and category_id is None:
+            return _error("invalid_category", 400)
+        page = _int_value(request.args.get("page"))
+        rows, total = list_series(query, page, category_id)
+        items = []
+        for row in rows:
+            item = _public_item(_card_item(row))
+            item.update(title=str(_metadata_dict(row).get('series_name') or '').strip()[:120],
+                        edition=str(_metadata_dict(row).get('status') or '')[:80],
+                        episode_count=int(row['episode_count']), season_count=int(row['season_count']),
+                        quality_count=int(row['quality_count']), kind='series')
+            items.append(item)
+        return _json(dict(items=items, total=total, page=page, page_size=LIBRARY_PAGE_SIZE,
+                          has_more=(page + 1) * LIBRARY_PAGE_SIZE < total), cache=False)
+
+    @app.route(f"{URL_PREFIX}/api/series/<int:video_id>", methods=["GET"])
+    @_read_only
+    def miniapp_series_detail(video_id):
+        from miniapp_series import series_detail
+        _, failure = _require_init_data({'initData': request.headers.get('X-Telegram-Init-Data')})
+        if failure is not None:
+            return failure
+        selection = {'page': _int_value(request.args.get('page'))}
+        if 'season' in request.args:
+            number = _int_value(request.args['season'], default=None, maximum=2**31 - 1)
+            if number is None:
+                return _error('invalid_selection', 400)
+            selection['season'] = number
+        if 'quality' in request.args:
+            selection['quality'] = request.args['quality']
+        try:
+            detail = series_detail(video_id, selection)
+        except ValueError:
+            return _error('invalid_selection', 400)
+        if detail is None:
+            return _error('not_found', 404)
+        detail['items'] = [dict(_public_item(_card_item(row)),
+                                episode_number=int(row['metadata']['episode_number']))
+                           for row in detail.pop('episodes')]
+        return _json(detail, cache=False)
+
+    @app.route(f"{URL_PREFIX}/api/share-message", methods=["POST"])
+    def miniapp_share_message():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _error("invalid_body", 400)
+        user_id, failure = _require_init_data(payload)
+        if failure is not None:
+            return failure
+        if bot is None:
+            return _error("share_unavailable", 503)
+        url = miniapp_url()
+        if not url:
+            return _error("share_unavailable", 503)
+        try:
+            prepared = bot.save_prepared_inline_message(
+                user_id, _share_inline_result(url),
+                allow_user_chats=True, allow_group_chats=True)
+        except Exception as exc:  # Telegram clients expose several transport errors here.
+            logger.warning("Mini App share preparation failed: %s", type(exc).__name__)
+            return _error("share_unavailable", 502)
+        prepared_id = getattr(prepared, "id", None)
+        if not isinstance(prepared_id, str) or not prepared_id:
+            return _error("share_unavailable", 502)
+        return _json({"prepared_message_id": prepared_id}, cache=False)
 
     @app.route(f"{URL_PREFIX}/api/video/<int:video_id>", methods=["GET"])
     @_read_only

@@ -255,7 +255,8 @@ class PageTest(MiniAppTestBase):
         self.assertEqual(body.count(sdk_url), 1)
         self.assertIn("window.Telegram && window.Telegram.WebApp", body)
         self.assertIn("tg.close()", body)
-        self.assertIn('fetch("/app/api/library', body)
+        self.assertIn('state.view === "series" ? "/series" : "/library"', body)
+        self.assertIn('fetch("/app/api" + endpoint', body)
         self.assertIn("/app/api/favorite", body)
         self.assertIn("/app/api/open-video", body)
         # لا أسرار ولا موارد خارجية عدا سكربت تيليجرام الرسمي
@@ -691,7 +692,8 @@ class RouteRegistrationTest(MiniAppTestBase):
         module = fresh_webhook_module()
         rules = {rule.rule for rule in module.app.url_map.iter_rules()}
         for expected in ("/app", "/app/api/library", "/app/api/categories",
-                         "/app/api/favorite", "/app/api/video/<int:video_id>",
+                         "/app/api/favorite", "/app/api/share-message",
+                         "/app/api/video/<int:video_id>",
                          "/app/thumb/<int:video_id>"):
             with self.subTest(route=expected):
                 self.assertIn(expected, rules)

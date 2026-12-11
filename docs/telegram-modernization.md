@@ -80,7 +80,10 @@
   وتُنشر كمتغيّرات CSS `--tg-safe-*` / `--tg-content-safe-*` (قيمة شاذة ⇒ 0).
 - `HapticFeedback.impactOccurred`/`notificationOccurred` للنجاح/الفشل فقط عند التوفّر.
 - `addToHomeScreen()` يظهر الزر فقط إذا وُجدت الدالة؛ وإلا يبقى مخفياً/معطّلاً بشرح.
-- `shareMessage(text, callback)` ثم `openTelegramLink` (رابط `t.me/share/url`) ثم `navigator.share` ثم النسخ.
+- `shareMessage(prepared_message_id, callback)` بعد أن ينشئ الخادم رسالة Inline مؤقتة عبر
+  `savePreparedInlineMessage` للمستخدم الموقّع؛ عند غياب `initData` أو فشل التجهيز يُستخدم
+  `openTelegramLink` (رابط `t.me/share/url`) ثم `navigator.share` ثم النسخ. لا يُمرَّر نص حر
+  إلى `shareMessage` لأن Telegram يتطلب معرّف الرسالة المجهزة.
 
 ## المرحلة 8 — احترام 429 / `retry_after`
 

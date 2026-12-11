@@ -23,6 +23,9 @@ from db_manager import (
     get_unread_comments_count, get_bot_stats_or_none, get_bot_subscriber_count_or_none
 )
 from . import helpers
+from . import season_delivery
+from . import episode_progress
+from . import follow_notifications
 from . import rich_reports
 from . import admin_handlers
 from . import comment_handlers  # إضافة معالجات التعليقات
@@ -126,7 +129,7 @@ def register(bot, admin_ids):
                     return
                 # الإرسال أولاً: لا عدّ مشاهدات/سجل من مصدر محذوف (فشل النسخ لا يحسب)
                 copied = bot.copy_message(chat_id, video['chat_id'], video['message_id'])
-                if copied is None:
+                if type(getattr(copied, 'message_id', None)) is not int or copied.message_id <= 0:
                     bot.send_message(chat_id, "❌ تعذّر إرسال الفيديو حالياً. حاول مرة أخرى.")
                     return
                 # المقاييس بعد نجاح النسخ فقط، وفشلها لا يُعلن خطأ للمستخدم ولا يُعاد
@@ -161,6 +164,15 @@ def register(bot, admin_ids):
             user_id = call.from_user.id
             data = _split(getattr(call, 'data', '') or '')
             action = data[0] if data else ''
+
+            if action == 'follow_stop':
+                follow_notifications.dispatch(bot, call, action, data[1] if len(data) == 2 else '')
+                return
+
+            # Stopping your own request must work even if subscription checks fail.
+            if action in ('season_stop', 'season_status'):
+                season_delivery.dispatch(bot, call, action, data[1] if len(data) == 2 else '')
+                return
 
 # ملاحظة: سنجيب على callback_query في كل معالج حسب الحاجة بدلاً من الرد الفوري هنا
 
@@ -945,6 +957,16 @@ def register(bot, admin_ids):
                 bot.answer_callback_query(call.id)
                 run_inline_menu_action(bot, call, data[1] if len(data) > 1 else "")
 
+            elif action in ("season", "season_send"):
+                season_delivery.dispatch(bot, call, action, data[1] if len(data) == 2 else '')
+
+            elif action == 'follow_series':
+                follow_notifications.dispatch(bot, call, action, data[1] if len(data) == 2 else '')
+
+            elif action in ('episode_progress', 'episode_next', 'episode_last',
+                            'episode_quality', 'episode_reset'):
+                episode_progress.dispatch(bot, call, action, data[1] if len(data) == 2 else '')
+
             elif action == "video":
                 try:
                     # يدعم الصيغة القديمة (video::id::message_id::chat_id) والصيغة الأخرى (video::id::chat_id::message_id)
@@ -967,12 +989,18 @@ def register(bot, admin_ids):
                         message_id_int = video_row.get('message_id') or message_id_int
                         chat_id_int = video_row.get('chat_id') or chat_id_int
                     
-                    # زيادة عداد المشاهدات وإضافة للسجل
-                    increment_video_view_count(video_id_int)
-                    add_to_history(user_id, video_id_int)
-                    
-                    # محاولة إرسال الفيديو
-                    bot.copy_message(call.message.chat.id, chat_id_int, message_id_int)
+                    sent = bot.copy_message(call.message.chat.id, chat_id_int, message_id_int)
+                    confirmed_id = getattr(sent, 'message_id', None)
+                    if type(confirmed_id) is not int or confirmed_id <= 0:
+                        bot.answer_callback_query(call.id, "لم يتأكد إرسال الفيديو.", show_alert=True)
+                        return
+                    # Measurement errors must never replay a confirmed media send.
+                    for record in (lambda: increment_video_view_count(video_id_int),
+                                   lambda: add_to_history(user_id, video_id_int)):
+                        try:
+                            record()
+                        except Exception as exc:
+                            logger.warning("Video metric failed after delivery: %s", type(exc).__name__)
                     
                     # إضافة لوحة التقييم
                     rating_keyboard = helpers.create_video_action_keyboard(video_id_int, user_id)

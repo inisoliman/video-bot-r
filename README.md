@@ -16,13 +16,22 @@ webhook service on Render (`python webhook_bot.py`), with PostgreSQL for storage
 - ✅ **Native command menu**: `setMyCommands` publishes Arabic descriptions for members
   and an extended admin-only list per admin chat; the ☰ menu button opens them
 - ✅ **Mini App library** (`/app`): in-Telegram grid of cards with thumbnails, live
-  search, category chips, paging and favorites (identity from validated `initData`)
+  search, category chips, paging, favorites and prepared-message sharing (identity from
+  validated `initData`)
+- ✅ **Mini App series cards**: optional series view groups seasons and qualities before
+  pagination, then offers ordered episode pages using the existing private-send flow.
+  See [series browsing, privacy and verification](docs/miniapp-series-cards.md).
 - ✅ **Connection Pooling**: optimized PostgreSQL connections
 - ✅ **Additive auto-migration**: schema bootstrap runs on every boot
   (`verify_and_repair_schema`), only `CREATE ... IF NOT EXISTS` / `ADD COLUMN IF NOT
   EXISTS`; nothing is dropped or renamed automatically
 - ✅ **Health endpoints**: `/`, `/health`, `/live`, `/ready` for monitoring
 - ✅ **Favorites, history, ratings, categories, search, inline mode**
+- ✅ **Whole-season delivery**: search/category episode lists offer a season button,
+  then an explicit quality choice with available episode counts. Episodes arrive as
+  separate messages in numeric order, with one copy per episode and no quality fallback.
+  Group/category/language editions stay separate; episodes need valid series/episode
+  metadata. Missing-quality counts compare episodes stored in this archive.
 - ✅ **Admin tools**: `/admin/*` maintenance routes (authenticated, see below)
 - ✅ **Offline test suite**: `tests/` runs without network, database or Telegram
 
@@ -32,15 +41,36 @@ no-external-CDN rule: no other external resource, font, image or analytics is ad
 If the SDK is unavailable, browsing still works and actions requiring signed `initData`
 truthfully ask the user to open the library inside Telegram.
 
-### Library (pyTelegramBotAPI 4.37.1)
-The client library is pinned to `4.37.1` (Bot API 10.2/10.3 era). The upgrade was
-audited against the previous `4.33.0` before applying: the only API removals are
+Season requests, ordered quality snapshots, progress and receipts are persisted in
+PostgreSQL. One active request per chat is enforced by a unique index; a session
+advisory lock excludes competing workers. Startup resumes safe pending work. The
+progress message shows confirmed N/M with refresh and owner-only stop controls;
+stop remains available when subscription verification is down. `429/retry_after`
+is a persisted deadline, so stopping also cancels a rate-limit wait.
+An abandoned sending marker or uncertain transport response stops the request
+without replaying that episode. Confirmed receipts feed a separate atomic,
+idempotent history/views transaction; accounting failures never resend media.
+An HTTP request already started may still finish after stop. No exactly-once
+guarantee is claimed. See [queue workflow, verification and limits](docs/persistent-season-queue.md).
+Current Telegram research and the proposed next steps: [development plan](docs/telegram-development-plan-2026-12.md).
+
+Private **series follow notifications** are opt-in from search/category season controls.
+Existing episodes form a baseline; a durable logical episode ledger suppresses alerts
+for new qualities and reindexing. Alerts offer quality selection and owner-only cancel,
+without sending video automatically. See [consent, verification and limits](docs/series-follow-notifications.md).
+
+### Library (pyTelegramBotAPI 4.38.0)
+The client library is pinned to `4.38.0` (Bot API 10.5 support). The upgrade was
+audited against the installed `4.37.1` surface and the existing offline suite before applying.
+The earlier `4.33.0` to `4.37.1` audit found removals only for
 inline-result thumbnail aliases, a `Bot(...)` constructor flag and the old
 `MenuButtonWebApp` shape — none of them used by this bot. `4.33.0` already supported
 `style=`, `WebAppInfo`, `MenuButton*` and `set_my_commands`, so the upgrade by itself
 adds no user-facing feature; it mainly keeps the client current and adds `aiohttp`
 as a hard dependency (installed by `pip install -r requirements.txt`). HTML Widgets
-(Bot API 10.4) are **not** exposed by the library yet, so the bot does not use them.
+(Bot API 10.4) are available through `send_widget` and `answer_widget_query` in 4.38.0,
+but the bot does not use them: Telegram currently restricts production widgets to private
+chats and protects them from forwarding, which does not fit video-season delivery.
 Details: `docs/pytba-upgrade-audit.md`. What the bot actually uses from that surface
 (disabled buttons, `copy_text`, expandable blockquotes, rich reports, ephemeral group
 notices, draft progress, optional checklists, Mini App SDK integrations, `429`/`retry_after`
@@ -135,7 +165,10 @@ token is added server-side and never appears in a client-visible URL or in the l
 | `GET` | `/telegram_file/<path>` | – | Server-side Telegram file redirect |
 | `GET` | `/app` | – | Mini App library page (inside Telegram) |
 | `GET` | `/app/api/library`, `/app/api/categories`, `/app/api/video/<id>` | – | Mini App read APIs (no `file_id`/`chat_id` in responses) |
+| `GET` | `/app/api/series` | – | Grouped, paged series summaries with search/category filters |
+| `GET` | `/app/api/series/<video_id>` | Signed `X-Telegram-Init-Data` header | Season/quality summaries and a bounded ordered episode page |
 | `POST` | `/app/api/favorite` | Telegram `initData` (validated) | Add/remove a favorite for the signed-in user |
+| `POST` | `/app/api/share-message` | Telegram `initData` (validated) | Prepare a Telegram message for Mini App `shareMessage` |
 | `POST` | `/app/api/open-video` | Telegram `initData` + required subscriptions | Deliver a video to the signed user's private chat |
 | `GET` | `/app/thumb/<video_id>` | – | Redirect to `/thumbnail/...` without exposing `file_id` |
 | `POST` | `/admin/publish_commands` | management token | Re-publish the bot command menu |
@@ -293,6 +326,14 @@ covered by the offline suite:
   [`docs/group-cleanup-workflow-ar.md`](docs/group-cleanup-workflow-ar.md).
 
 ## 🛠️ Development
+
+Phase 4 adds private season continuation: last confirmed sent episode, exactly N+1 in
+the same season/edition, and an explicit preferred quality that can be cleared.
+Single episode requests reuse the persistent queue with durable duplicate protection;
+legacy history is not backfilled as proof of delivery. See
+[`docs/episode-delivery-progress.md`](docs/episode-delivery-progress.md) for behavior,
+local PostgreSQL checks, rollback, privacy and live Telegram limitations.
+
 ```bash
 python -m unittest discover -s tests -v
 python -m compileall -q handlers db_manager.py state_manager.py webhook_bot.py utils.py miniapp.py tests scripts

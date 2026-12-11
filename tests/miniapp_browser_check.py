@@ -133,6 +133,15 @@ class StubHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path.endswith("/share-message"):
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return self._reply({"error": "invalid_body"}, 400)
+            with STATE_LOCK:
+                STATE["open_requests"].append({"share_initData": body.get("initData")})
+            return self._reply({"prepared_message_id": "prepared-library-1"})
         if parsed.path.endswith("/open-video"):
             length = int(self.headers.get("Content-Length") or 0)
             try:
@@ -1028,16 +1037,22 @@ def run_modern_sdk_checks(browser, stub_base, app_base):
           snapshot["homeCalls"] == 2 and "notification:error" in snapshot["haptics"]
           and "تعذر" in bc.toast_text(), snapshot["haptics"])
 
+    with STATE_LOCK:
+        STATE["tm_data"] = make_init_data(TEST_BOT_TOKEN, MEMBER_ID)
+    signed_share_data = STATE["tm_data"]
+    page.evaluate("s => { window.Telegram.WebApp.initData = s; "
+                  "window.Telegram.WebApp.initDataUnsafe = { user: { id: 500 } }; }",
+                  signed_share_data)
     page.click("#shareBtn")
     page.wait_for_timeout(150)
     snapshot = rec()
     shared = snapshot["shareCalls"]
-    check("phase 7: share uses shareMessage", len(shared) == 1 and snapshot["linkCalls"] == [],
+    check("phase 7: share uses a prepared-message id", shared == ["prepared-library-1"]
+          and snapshot["linkCalls"] == [],
           shared)
-    app_url_full = app_base + MODERN_PAGE_PATH
     leaked = [m for m in markers if shared and m in shared[0]]
-    check("phase 7: shared app URL is origin + pathname only",
-          shared and app_url_full in shared[0] and not leaked, shared)
+    check("phase 7: prepared share id contains no page or init-data values",
+          not leaked and all(marker not in "prepared-library-1" for marker in markers), shared)
 
     with STATE_LOCK:
         STATE["tm_data"] = make_init_data(TEST_BOT_TOKEN, MEMBER_ID)
@@ -1079,7 +1094,8 @@ def run_modern_sdk_checks(browser, stub_base, app_base):
     page.click("#homeBtn")
     page.wait_for_timeout(150)
     check("phase 7: throwing haptics never block the toolbar actions",
-          len(rec()["shareCalls"]) == 1 and rec()["homeCalls"] == 1, rec()["counts"])
+          len(rec()["shareCalls"]) == 0 and len(rec()["linkCalls"]) == 1
+          and rec()["homeCalls"] == 1, rec()["counts"])
     context.close()
 
     # Unsupported client: an older client without any phase 7 method, so every

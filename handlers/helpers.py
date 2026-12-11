@@ -14,6 +14,7 @@ from .button_styles import (
     inline_button,
     keyboard_button,
 )
+from .season_delivery import add_season_buttons
 from db_manager import (
     get_child_categories, get_category_by_id, get_user_video_rating,
     get_video_rating_stats, VIDEOS_PER_PAGE, CALLBACK_DELIMITER,
@@ -436,6 +437,7 @@ def create_paginated_keyboard(videos, total_count, current_page, action_prefix, 
         display_title = format_video_display_info(video)
         keyboard.add(inline_button(display_title, STYLE_PRIMARY, callback_data=f"video::{video['id']}::{video['message_id']}::{video['chat_id']}"))
 
+    add_season_buttons(keyboard, mutable_videos)
     nav_buttons = []
     base_callback = f"{action_prefix}::{context_id}"
 
@@ -486,6 +488,7 @@ def create_combined_keyboard(child_categories, videos, total_video_count, curren
             keyboard.add(inline_button(f"▶️ {display_title}", STYLE_PRIMARY, callback_data=f"video::{video['id']}::{video['message_id']}::{video['chat_id']}") , row_width=1)
 
             
+    add_season_buttons(keyboard, videos)
     nav_buttons = []
     total_pages = max(math.ceil(total_video_count / VIDEOS_PER_PAGE), 1) if total_video_count else 1
 
