@@ -65,7 +65,9 @@ class FollowStore:
 
     def _catalog(self, conn, follow):
         return _query(conn, """SELECT * FROM video_archive
-            WHERE LOWER(BTRIM(metadata->>'series_name'))=%s
+            WHERE LOWER(BTRIM(REGEXP_REPLACE(
+                REGEXP_REPLACE(metadata->>'series_name', '[.](mp4|mkv|avi|mov|webm)$', '', 'i'),
+                '[[:space:]/|_-]*(e|episode|الحلقة)[[:space:]]*0*[0-9]+$', '', 'i'), ' /|_-'))=%s
               AND category_id IS NOT DISTINCT FROM %s
               AND COALESCE(metadata->>'status','')=%s""",
             (follow['series_name'], follow['category_id'], follow['edition']), fetch='all')

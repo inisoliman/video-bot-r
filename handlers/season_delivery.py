@@ -2,6 +2,7 @@
 
 import html
 import logging
+import re
 
 from telebot.types import InlineKeyboardMarkup
 
@@ -17,16 +18,25 @@ def _positive_integer(number):
     return int(text) if text.isdecimal() and int(text) > 0 else None
 
 
+def canonical_series_name(name):
+    """Remove a repeated episode marker or media suffix from legacy titles."""
+    title = str(name or '').strip()
+    title = re.sub(r'\.(?:mp4|mkv|avi|mov|webm)$', '', title, flags=re.IGNORECASE)
+    title = re.sub(r'\s*[/|_-]*\s*(?:e|episode|الحلقة)\s*0*\d+$', '', title,
+                   flags=re.IGNORECASE)
+    return title.strip(' /|_-').strip()
+
+
 def season_identity(video):
     metadata = video.get('metadata') or {}
     if not isinstance(metadata, dict):
         return None
-    name = str(metadata.get('series_name') or '').strip()
+    name = canonical_series_name(metadata.get('series_name')).lower()
     episode = _positive_integer(metadata.get('episode_number'))
     season = metadata.get('season_number')
     if not name or episode is None or (season is not None and _positive_integer(season) is None):
         return None
-    return (name.lower(), _positive_integer(season),
+    return (name, _positive_integer(season),
             video.get('category_id'), metadata.get('status') or '')
 
 
@@ -41,7 +51,7 @@ def add_season_buttons(keyboard, videos):
         if identity is None or identity in seen:
             continue
         seen.add(identity)
-        name = str(video['metadata']['series_name']).strip()[:45]
+        name = canonical_series_name(video['metadata']['series_name'])[:45]
         label = f"الموسم {identity[1]} كامل" if identity[1] else "جميع الحلقات"
         keyboard.add(inline_button(f"📺 {name} — {label}", STYLE_SUCCESS,
                                    callback_data=f"season::{video['id']}"), row_width=1)

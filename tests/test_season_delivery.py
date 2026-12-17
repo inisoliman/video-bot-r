@@ -41,6 +41,19 @@ class SeasonSelectionTest(unittest.TestCase):
         seasons.add_season_buttons(keyboard, [episode(1, 1, season=None)])
         self.assertIn('جميع الحلقات', keyboard.keyboard[0][0].text)
 
+    def test_episode_suffixes_and_media_extensions_share_one_season_button(self):
+        rows = [episode(1, 1, name='The Chosen / E01.mp4'),
+                episode(2, 2, name='The Chosen / E02'),
+                episode(3, 3, name='The Chosen / E03.mkv')]
+        from telebot.types import InlineKeyboardMarkup
+        keyboard = InlineKeyboardMarkup()
+        seasons.add_season_buttons(keyboard, rows)
+        buttons = [button for row in keyboard.keyboard for button in row]
+        self.assertEqual(len(buttons), 3)
+        self.assertEqual(sum(button.text.endswith('الموسم 1 كامل') for button in buttons), 1)
+        self.assertIn('The Chosen', buttons[0].text)
+        self.assertNotIn('E01', buttons[0].text)
+
     def test_quality_counts_are_unique_episodes_and_media_is_not_sent_yet(self):
         rows = [episode(1, 1), episode(2, 2), episode(3, 1, '1080p'), episode(4, 1)]
         with mock.patch.object(db, 'get_series_videos', return_value=rows):
@@ -156,6 +169,7 @@ class SeasonIntegrationTest(unittest.TestCase):
         self.assertEqual(params, (1,))
         self.assertIn('seed.id = %s', sql)
         self.assertIn('IS NOT DISTINCT FROM', sql)
+        self.assertIn('REGEXP_REPLACE', sql)
         self.assertNotIn('LIMIT', sql)
         with mock.patch.object(db, 'execute_query_strict', side_effect=RuntimeError('db offline')):
             with self.assertRaises(RuntimeError):
