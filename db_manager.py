@@ -583,8 +583,12 @@ def get_series_videos(video_id):
     return execute_query_strict("""
         SELECT v.* FROM video_archive v
         JOIN video_archive seed ON seed.id = %s
-        WHERE LOWER(BTRIM(v.metadata->>'series_name')) =
-              LOWER(BTRIM(seed.metadata->>'series_name'))
+        WHERE LOWER(BTRIM(REGEXP_REPLACE(
+                  REGEXP_REPLACE(v.metadata->>'series_name', '[.](mp4|mkv|avi|mov|webm)$', '', 'i'),
+                  '[[:space:]/|_-]*(e|episode|الحلقة)[[:space:]]*0*[0-9]+$', '', 'i'), ' /|_-')) =
+              LOWER(BTRIM(REGEXP_REPLACE(
+                  REGEXP_REPLACE(seed.metadata->>'series_name', '[.](mp4|mkv|avi|mov|webm)$', '', 'i'),
+                  '[[:space:]/|_-]*(e|episode|الحلقة)[[:space:]]*0*[0-9]+$', '', 'i'), ' /|_-'))
           AND v.category_id IS NOT DISTINCT FROM seed.category_id
           AND COALESCE(v.metadata->>'status', '') =
               COALESCE(seed.metadata->>'status', '')

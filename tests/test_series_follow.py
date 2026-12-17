@@ -84,6 +84,8 @@ class FollowConsentTest(unittest.TestCase):
         second = episode(2, 1)
         second['metadata']['status'] = 'مدبلج'
         self.assertNotEqual(series_identity(first), series_identity(second))
+        messy = episode(4, 2, name='مسلسل الاختبار / E02.mp4')
+        self.assertEqual(series_identity(first), series_identity(messy))
         self.assertEqual(logical_episodes([first, episode(3, 1, '1080p')]), {(1, 1): 3})
 
 
