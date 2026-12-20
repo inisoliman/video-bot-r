@@ -111,6 +111,18 @@ class WorkerBoundaryTest(unittest.TestCase):
         self.bot.copy_message.assert_not_called()
         self.session.failed.assert_called_once_with(self.episode, 'failed')
 
+    def test_idle_pass_skips_statistics_and_reports_no_deadline(self):
+        self.store.due_jobs.return_value = []
+        self.store.next_due_at.return_value = None
+        self.assertEqual(self.worker.run_once(), (False, None))
+        self.store.record_statistics.assert_not_called()
+
+    def test_working_pass_keeps_fast_cadence_and_statistics(self):
+        worked, next_due = self.worker.run_once()
+        self.assertTrue(worked)
+        self.assertIsNone(next_due)
+        self.assertGreaterEqual(self.store.record_statistics.call_count, 2)
+
 
 class QueueControlsTest(unittest.TestCase):
     def setUp(self):

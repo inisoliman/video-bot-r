@@ -23,6 +23,7 @@ import telebot
 from telebot.apihelper import ApiTelegramException
 
 import db_manager
+from worker_wake import _EVENTS, wait_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,10 @@ PURGE_EVERY_SECONDS = 3600
 
 # مستخدمة من webhook_bot: تقرأ مفتاح الإيقاف من bot_settings.
 _enabled_checker = None
+_enabled_cache = None
+_enabled_checked_at = 0.0
+_enabled_cache_checker = None
+_ENABLED_REFRESH_SECONDS = 900
 
 _worker = None
 _worker_lock = threading.Lock()
@@ -45,20 +50,44 @@ def set_enabled_checker(checker):
     """تسجيل دالة تعيد هل الميزة مفعّلة (تُقرأ من إعدادات الأدمن)."""
     global _enabled_checker
     _enabled_checker = checker if callable(checker) else None
+    global _enabled_cache, _enabled_checked_at
+    _enabled_cache = None
+    _enabled_checked_at = 0.0
     return _enabled_checker
 
 
 def _feature_enabled():
+    global _enabled_cache, _enabled_checked_at, _enabled_cache_checker
     if _enabled_checker is None:
         return True
+    now = time.monotonic()
+    if (_enabled_cache_checker is _enabled_checker and _enabled_cache is not None
+            and now - _enabled_checked_at < _ENABLED_REFRESH_SECONDS):
+        return _enabled_cache
     try:
         state = _enabled_checker()
     except Exception as exc:  # noqa: BLE001 - نمنع الحذف عند عدم معرفة الإعداد
         logger.warning("Group cleanup setting unavailable: %s", type(exc).__name__)
+        _enabled_cache = False
+        _enabled_checked_at = now
+        _enabled_cache_checker = _enabled_checker
         return False
     if state is None:
-        return False
-    return bool(state)
+        _enabled_cache = False
+    else:
+        _enabled_cache = bool(state)
+    _enabled_checked_at = now
+    _enabled_cache_checker = _enabled_checker
+    return _enabled_cache
+
+
+def update_enabled_cache(state):
+    """Apply a successfully saved admin setting immediately in this process."""
+    global _enabled_cache, _enabled_checked_at, _enabled_cache_checker
+    _enabled_cache = bool(state)
+    _enabled_checked_at = time.monotonic()
+    _enabled_cache_checker = _enabled_checker
+    _EVENTS['group'].set()
 
 
 def _ttl_seconds():
@@ -290,22 +319,28 @@ class GroupCleanupWorker:
 
     def stop(self):
         self._stop.set()
+        _EVENTS['group'].set()
 
     def _run(self):
         while not self._stop.is_set():
-            self._run_once()
-            self._stop.wait(WORKER_INTERVAL_SECONDS)
+            _EVENTS['group'].clear()
+            worked, next_due = self._run_once()
+            timeout = 1 if worked else wait_timeout(next_due)
+            _EVENTS['group'].wait(timeout)
 
     def _run_once(self):
         try:
             if _feature_enabled():
                 db_manager.retire_group_message_anchors()
                 db_manager.requeue_stale_group_deletions(lease_seconds=300)
-                self._process_due()
+                worked = self._process_due()
                 self._purge_occasionally()
+                return worked, db_manager.earliest_group_deletion_at()
+            return False, None
         except Exception as exc:  # noqa: BLE001 - العامل لا يموت
             logger.warning(
                 "Group cleanup cycle failed: %s", type(exc).__name__)
+            return False, None
 
     def _purge_occasionally(self):
         now = time.monotonic()
@@ -330,6 +365,7 @@ class GroupCleanupWorker:
                     "Group cleanup row %s failed: %s",
                     row.get('id'), type(exc).__name__)
                 self._retry_or_skip(row, exc)
+        return bool(rows)
 
     def _delete(self, row):
         try:

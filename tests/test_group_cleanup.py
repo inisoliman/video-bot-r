@@ -650,6 +650,7 @@ class StatefulQueueTest(support.OfflineTestCase):
             retry_group_deletion=queue.retry_group_deletion,
             finish_group_deletion=queue.finish_group_deletion,
             enqueue_group_message_deletion=queue.enqueue_group_message_deletion,
+            earliest_group_deletion_at=lambda: None,
             retire_group_message_anchors=queue.retire_group_message_anchors,
             mark_group_message_anchor=queue.mark_group_message_anchor,
         )

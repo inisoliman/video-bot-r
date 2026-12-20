@@ -99,6 +99,8 @@ class FollowStore:
                 self._remember(conn, follow, 'baseline')
                 _query(conn, "UPDATE series_follows SET active=TRUE,next_at=NOW() WHERE id=%s", (follow['id'],))
             conn.commit()
+            from worker_wake import wake_follow_worker
+            wake_follow_worker()
             return follow['id']
 
     def disable(self, user_id, follow_id):
@@ -144,9 +146,12 @@ class FollowSession:
 
     def prepare(self):
         """Choose one due follow fairly; abandoned send intents are never replayed."""
+        self.next_due_at = None
         follow = _query(self.conn, """SELECT * FROM series_follows WHERE active
             AND next_at<=NOW() ORDER BY next_at,id FOR UPDATE LIMIT 1""")
         if not follow:
+            row = _query(self.conn, "SELECT MIN(next_at) AS next_at FROM series_follows WHERE active")
+            self.next_due_at = row['next_at'] if row else None
             self.conn.rollback()
             return None
         _query(self.conn, """UPDATE series_notifications SET status='uncertain'
@@ -155,15 +160,27 @@ class FollowSession:
         pending = _query(self.conn, """SELECT * FROM series_notifications
             WHERE follow_id=%s AND status='pending' ORDER BY season,episode""", (follow['id'],), fetch='all')
         notice = next((row for row in pending if (row['season'], row['episode']) in catalog), None)
-        self.defer(follow['id'], 30)
-        return dict(notice, user_id=follow['user_id'], series_name=follow['series_name'],
-                    edition=follow['edition']) if notice else None
+        if notice:
+            self.defer(follow['id'], 1.1)
+            return dict(notice, user_id=follow['user_id'], series_name=follow['series_name'],
+                        edition=follow['edition'])
+        from worker_wake import idle_interval_seconds
+        self.defer(follow['id'], idle_interval_seconds())
+        row = _query(self.conn, "SELECT MIN(next_at) AS next_at FROM series_follows WHERE active")
+        self.next_due_at = row['next_at'] if row else None
+        self.conn.rollback()
+        return None
 
     def defer(self, follow_id, seconds):
         """Persist a poll or rate-limit deadline instead of sleeping with a transaction."""
         _query(self.conn, "UPDATE series_follows SET next_at=NOW()+(%s*INTERVAL '1 second') WHERE id=%s",
                (seconds, follow_id))
         self.conn.commit()
+
+    def next_deadline(self):
+        row = _query(self.conn, "SELECT MIN(next_at) AS next_at FROM series_follows WHERE active")
+        self.conn.rollback()
+        return row['next_at'] if row else None
 
     def retry(self, notice, seconds):
         """Commit a rejected intent and its official retry deadline atomically."""

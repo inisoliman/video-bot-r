@@ -236,24 +236,34 @@ if limiter:
 
 @app.route("/health", methods=["GET"])
 def health():
-    try:
-        from db_manager import get_db_connection
-        with get_db_connection() as conn:
-            if conn:
-                db_status = "connected"
-            else:
-                db_status = "disconnected"
-    except Exception as e:
-        # لا نُسرّب رسالة الاستدعاء الداخلية (قد تحتوي مضيف/مستخدم القاعدة)
-        logger.warning("Health DB check failed: %s", type(e).__name__)
-        db_status = f"error: {type(e).__name__}"
-    
+    db_status = _cached_database_status()
     return jsonify({
         "status": "ok",
         "database": db_status,
         "bot_token": "configured" if BOT_TOKEN else "missing",
         "webhook_configured": bool(APP_URL)
     })
+
+
+_health_cache_lock = threading.Lock()
+_health_cache = {"checked_at": 0.0, "status": "unknown"}
+
+
+def _cached_database_status():
+    """Probe PostgreSQL at most once per ten minutes for /health requests."""
+    now = time.monotonic()
+    with _health_cache_lock:
+        if now - _health_cache["checked_at"] < 600:
+            return _health_cache["status"]
+        try:
+            from db_manager import get_db_connection
+            with get_db_connection() as conn:
+                status = "connected" if conn else "disconnected"
+        except Exception as error:
+            logger.warning("Health DB check failed: %s", type(error).__name__)
+            status = f"error: {type(error).__name__}"
+        _health_cache.update(checked_at=now, status=status)
+        return status
 
 # استثناء health endpoint من rate limiting
 if limiter:

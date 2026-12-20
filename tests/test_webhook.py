@@ -589,6 +589,25 @@ class ReadyAndBootTest(WebhookTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("SECRET-BOT-TOKEN", response.get_data(as_text=True))
 
+    def test_health_database_status_is_cached_for_ten_minutes(self):
+        self.module._health_cache.update(checked_at=0.0, status="unknown")
+        calls = []
+
+        class Connection:
+            def __enter__(self):
+                calls.append(1)
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(self.module.time, "monotonic", side_effect=(1000, 1200, 1601)), \
+                mock.patch("db_manager.get_db_connection", return_value=Connection()):
+            self.client.get("/health")
+            self.client.get("/health")
+            self.client.get("/health")
+        self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

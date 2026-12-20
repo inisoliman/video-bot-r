@@ -615,7 +615,11 @@ def add_video(message_id, caption, chat_id, file_name, file_id, metadata, groupi
     """
     params = (message_id, caption, chat_id, file_name, file_id, metadata_json, grouping_key, category_id, thumbnail_file_id, content_type)
     result = execute_query(query, params, fetch="one", commit=True)
-    return result['id'] if result and 'id' in result else (result[0] if result else None)
+    video_id = result['id'] if result and 'id' in result else (result[0] if result else None)
+    if video_id:
+        from worker_wake import wake_follow_worker
+        wake_follow_worker()
+    return video_id
 
 # [إصلاح] إضافة دالة get_category_by_id قبل دالة add_category
 def get_category_by_id(category_id):
@@ -1987,6 +1991,8 @@ def enqueue_group_message_deletion(chat_id, message_id, delay_seconds, kind='mes
         query, (chat_id, message_id, kind, f"{int(delay_seconds)} seconds"),
         fetch="one", commit=True)
     if row:
+        from worker_wake import wake_group_cleanup_worker
+        wake_group_cleanup_worker()
         return row['id']
     existing = execute_query_strict(
         "SELECT id FROM group_message_cleanup WHERE chat_id = %s AND message_id = %s",
@@ -2066,6 +2072,8 @@ def mark_group_message_anchor(chat_id, message_id, delay_seconds):
                     claim_token = NULL, last_error = NULL
             """, (chat_id, message_id, f"{int(delay_seconds)} seconds"))
             conn.commit()
+            from worker_wake import wake_group_cleanup_worker
+            wake_group_cleanup_worker()
     return True
 
 
@@ -2153,6 +2161,14 @@ def claim_due_group_deletions(limit=25):
     """
     return execute_query_strict(
         query, (limit,), fetch="all", commit=True) or []
+
+
+def earliest_group_deletion_at():
+    """Return the next persisted pending deletion deadline, if any."""
+    row = execute_query_strict(
+        "SELECT MIN(delete_at) AS delete_at FROM group_message_cleanup "
+        "WHERE status = 'pending' AND kind <> 'anchor'")
+    return row['delete_at'] if row else None
 
 
 def finish_group_deletion(row_id, status='done', error=None, claim_token=None):

@@ -154,6 +154,8 @@ def start_season_delivery(bot, call, video_id):
         bot.answer_callback_query(call.id, 'يوجد طلب إرسال موسم بالفعل في هذه المحادثة.', show_alert=True)
         update_progress(bot, store.active_for(request))
         return
+    from worker_wake import wake_season_worker
+    wake_season_worker()
     bot.answer_callback_query(call.id, 'تم حفظ طلب الإرسال.')
     update_progress(bot, store.get(job['id']))
 

@@ -99,6 +99,8 @@ def _enqueue_episode(bot, call, target, last):
         bot.answer_callback_query(call.id, "يوجد طلب جارٍ أو سبق حفظ هذا الاختيار. حدّث الاستكمال.", show_alert=True)
         seasons.update_progress(bot, store.active_for(request))
         return
+    from worker_wake import wake_season_worker
+    wake_season_worker()
     bot.answer_callback_query(call.id, "تم حفظ طلب الحلقة؛ التقدم يتغير بعد تأكيد الإرسال فقط.")
     seasons.update_progress(bot, store.get(job['id']))
 
