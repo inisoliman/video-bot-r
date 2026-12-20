@@ -8,9 +8,10 @@ from telebot import apihelper
 from telebot.types import InlineKeyboardMarkup
 
 import db_manager as db
-from series_follow import FollowStore, series_identity
+from series_follow import FollowSession, FollowStore, series_identity
 from .button_styles import STYLE_DANGER, STYLE_PRIMARY, inline_button
 from .telegram_rate_limit import retry_after_seconds
+from worker_wake import _EVENTS, wait_timeout
 
 logger = logging.getLogger(__name__)
 _START_LOCK = threading.Lock()
@@ -82,14 +83,18 @@ class FollowWorker:
         from .helpers import check_subscription
         with self.store.poll_session() as session:
             if session is None:
-                return
+                return False, None
             notice = session.prepare()
+            next_due = session.next_due_at if isinstance(session, FollowSession) else None
             if notice is None or not check_subscription(self.bot, notice['user_id'])[0]:
-                return
+                return bool(notice), next_due
             if apihelper.RETRY_ON_ERROR:
-                return
+                return True, next_due
             if session.begin_send(notice):
                 self._send(session, notice)
+                if callable(getattr(type(session), 'next_deadline', None)):
+                    next_due = session.next_deadline()
+            return True, next_due
 
     def _send(self, session, notice):
         title = html.escape(notice['series_name'][:150])
@@ -118,13 +123,15 @@ class FollowWorker:
 
     def run(self):
         """Polling keeps deadlines in PostgreSQL and logs no payloads or identities."""
-        wake = threading.Event()
+        wake = _EVENTS['follow']
         while True:
+            wake.clear()
             try:
-                self.run_once()
+                worked, next_due = self.run_once()
             except Exception as error:
                 logger.warning('Series notification interrupted: %s', type(error).__name__)
-            wake.wait(1.1)
+                worked, next_due = False, None
+            wake.wait(1.1 if worked else wait_timeout(next_due))
 
 
 def start_follow_worker(bot):

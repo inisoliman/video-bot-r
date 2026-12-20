@@ -6,6 +6,7 @@ import threading
 from telebot import apihelper
 
 from season_queue import QueueStore
+from worker_wake import _EVENTS, wait_timeout
 from .telegram_rate_limit import retry_after_seconds
 
 logger = logging.getLogger(__name__)
@@ -53,10 +54,13 @@ class SeasonWorker:
             # Durable receipts remain eligible; only accounting is retried.
             logger.warning('Season statistics pending: %s', type(error).__name__)
 
-    def run_once(self):
+    def run_once(self, record_statistics=False):
         """A bounded pass; different workers can safely inspect the same requests."""
-        self._statistics()
-        for job_id in self.store.due_jobs():
+        jobs = self.store.due_jobs()
+        worked = bool(jobs)
+        if record_statistics or worked:
+            self._statistics()
+        for job_id in jobs:
             try:
                 with self.store.lock_job(job_id) as session:
                     if session is None:
@@ -71,16 +75,20 @@ class SeasonWorker:
                 # In particular, never replay HTTP after a DB/commit exception.
                 logger.warning('Season step interrupted: %s', type(error).__name__)
             self._statistics()
+        next_due = None if worked else getattr(self.store, 'next_due_at', lambda: None)()
+        return worked, next_due
 
     def run(self):
         """Poll deadlines rather than sleeping inside Telegram's retry_after."""
-        wake = threading.Event()
+        wake = _EVENTS['season']
         while True:
+            wake.clear()
             try:
-                self.run_once()
+                worked, next_due = self.run_once(record_statistics=True)
             except Exception as error:
                 logger.warning('Season queue unavailable: %s', type(error).__name__)
-            wake.wait(1)
+                worked, next_due = False, None
+            wake.wait(1 if worked else wait_timeout(next_due))
 
 
 def start_season_worker(bot):

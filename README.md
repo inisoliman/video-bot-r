@@ -155,8 +155,8 @@ token is added server-side and never appears in a client-visible URL or in the l
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/` | – | Health check |
-| `GET` | `/health` | – | Health + DB status (always 200; `database` reports the error) |
-| `GET` | `/live` | – | Liveness (always 200 while the process runs) |
+| `GET` | `/health` | – | Health + cached DB status (probe refreshes at most every 10 minutes) |
+| `GET` | `/live` | – | Liveness (always 200 while the process runs; use for Render health checks) |
 | `GET` | `/ready` | – | Readiness; 503 until boot migration succeeds |
 | `POST` | `/bot<token>` | Telegram secret (if configured) | Telegram webhook |
 | `POST` | `/set_webhook` | management token | Configure the webhook |

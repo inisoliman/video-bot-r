@@ -58,8 +58,12 @@ def group_menu_autodelete_state():
 def set_group_menu_autodelete(enabled):
     """حفظ الإعداد؛ True فقط عند تأكيد قاعدة البيانات."""
     try:
-        return set_bot_setting(
+        saved = set_bot_setting(
             GROUP_MENU_AUTODELETE_KEY, 'true' if enabled else 'false') is True
+        if saved:
+            from group_cleanup import update_enabled_cache
+            update_enabled_cache(enabled)
+        return saved
     except Exception as exc:  # noqa: BLE001 - نبلّغ الفشل بدل إسقاط الرد
         logger.error(
             "Group menu autodelete save failed: %s", type(exc).__name__)

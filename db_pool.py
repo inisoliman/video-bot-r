@@ -6,6 +6,7 @@
 import logging
 import os
 import threading
+import time
 from contextlib import contextmanager
 from urllib.parse import urlparse
 
@@ -22,6 +23,9 @@ _pool_lock = threading.Lock()
 CHECKOUT_ATTEMPTS = 3
 # فحص صحة قراءة فقط عند السحب: لا يبدأ أي التزام ولا يعيد كتابة أي شيء
 CHECKOUT_HEALTH_QUERY = "SELECT 1"
+RECENT_CONNECTION_SECONDS = 60
+_RECENT_CONNECTIONS = {}
+_recent_lock = threading.Lock()
 # أخطاء تعني أن هذا الاتصال (أو الكائن نفسه) لم يعد صالحاً ولا يجوز إعادته للـ pool
 FATAL_DB_ERRORS = (
     psycopg2.OperationalError,
@@ -90,6 +94,11 @@ def _connection_is_healthy(conn) -> bool:
         if _needs_commit(conn):
             logger.warning("Discarding pooled connection with an unfinished transaction")
             return False
+        with _recent_lock:
+            recent = _RECENT_CONNECTIONS.get(id(conn))
+            recently_used = recent is not None and recent[0] is conn and time.monotonic() - recent[1] < RECENT_CONNECTION_SECONDS
+        if recently_used:
+            return True
         with conn.cursor() as cursor:
             cursor.execute(CHECKOUT_HEALTH_QUERY)
             cursor.fetchone()
@@ -107,6 +116,8 @@ def _discard(pool, conn):
         conn.close()
     except Exception as exc:
         logger.warning("Could not close broken connection: %s", type(exc).__name__)
+    with _recent_lock:
+        _RECENT_CONNECTIONS.pop(id(conn), None)
     try:
         pool.putconn(conn, close=True)
     except Exception as exc:
@@ -164,6 +175,8 @@ def get_db_connection():
             _discard(pool, conn)
         else:
             try:
+                with _recent_lock:
+                    _RECENT_CONNECTIONS[id(conn)] = (conn, time.monotonic())
                 pool.putconn(conn)
             except Exception as exc:
                 logger.error("Could not return connection to pool: %s", type(exc).__name__)

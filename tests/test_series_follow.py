@@ -160,6 +160,31 @@ class FollowWorkerTest(unittest.TestCase):
         self.session.begin_send.assert_not_called()
         self.bot.send_message.assert_not_called()
 
+    def test_worker_pass_reports_active_pacing(self):
+        worked, next_due = self.worker.run_once()
+        self.assertTrue(worked)
+        self.assertIsNone(next_due)
+
+
+class FollowIdleDeadlineTest(unittest.TestCase):
+    def setUp(self):
+        self.bot = mock.Mock()
+
+    def test_no_new_episode_defers_to_idle_cadence_instead_of_thirty_seconds(self):
+        import series_follow
+        from datetime import datetime, timezone
+        follow = {'id': 4, 'user_id': 500, 'active': True}
+        conn = mock.Mock()
+        next_due = datetime.now(timezone.utc)
+        with mock.patch.object(series_follow, '_query', side_effect=(
+                follow, None, [], None, {'next_at': next_due})) as query, \
+                mock.patch.object(series_follow.FollowStore, '_remember', return_value={}):
+            session = series_follow.FollowSession(conn, series_follow.FollowStore())
+            self.assertIsNone(session.prepare())
+        defer_call = next(call for call in query.call_args_list
+                          if "INTERVAL '1 second'" in call.args[1])
+        self.assertGreaterEqual(defer_call.args[2][0], 900)
+
     def test_worker_start_is_idempotent_and_restarts_a_dead_thread(self):
         with mock.patch.object(follows, '_THREAD', None), \
                 mock.patch.object(follows.threading, 'Thread') as thread:

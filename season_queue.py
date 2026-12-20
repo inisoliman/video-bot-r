@@ -134,6 +134,14 @@ class QueueStore:
             conn.rollback()
             return [job['id'] for job in jobs]
 
+    def next_due_at(self):
+        """Earliest persisted deadline for an unfinished delivery job."""
+        with self.connect() as conn:
+            row = _query(conn, """SELECT MIN(next_at) AS next_at FROM season_delivery_jobs
+                WHERE status IN ('queued','running')""")
+            conn.rollback()
+            return row['next_at'] if row else None
+
     @contextmanager
     def lock_job(self, job_id):
         """Hold a session lock across commits/HTTP, released only after this step."""

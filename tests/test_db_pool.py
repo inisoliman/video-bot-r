@@ -150,6 +150,15 @@ class PoolSelectionTest(PoolTestBase):
         self.got_connection()
         self.assertEqual(fresh.health_calls, ['SELECT 1'])
 
+    def test_recently_used_connection_skips_probe_but_checks_transaction_state(self):
+        fresh = FakeConn('fresh')
+        self.pool.connections = [fresh]
+        db_pool._RECENT_CONNECTIONS[id(fresh)] = (fresh, db_pool.time.monotonic())
+        self.assertIs(self.got_connection(), fresh)
+        self.assertEqual(fresh.health_calls, [])
+        fresh.status = psycopg2.extensions.TRANSACTION_STATUS_INTRANS
+        self.assertFalse(db_pool._connection_is_healthy(fresh))
+
     def test_all_candidates_unhealthy_raises_without_retrying_operations(self):
         bad = [FakeConn(f'b{i}', health_error=psycopg2.InterfaceError('closed'))
                for i in range(db_pool.CHECKOUT_ATTEMPTS)]
